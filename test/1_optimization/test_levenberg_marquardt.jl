@@ -132,11 +132,36 @@ const ROSEN_X0 = [-1.2, 1.0]
         @test_throws ErrorException levenberg_marquardt((r, x) -> error("boom"), [1.0], 1)
     end
 
+    @testset "λ cannot get stuck at zero; singular solves are rejections, not errors" begin
+        @test_throws ArgumentError levenberg_marquardt(rosen!, ROSEN_X0, 2; lambda0 = 0.0)
+        @test_throws ArgumentError levenberg_marquardt(rosen!, ROSEN_X0, 2; lambda0 = -1.0)
+        @test_throws ArgumentError levenberg_marquardt(rosen!, ROSEN_X0, 2; lambda0_rel = 0.0)
+        @test_throws ArgumentError levenberg_marquardt(rosen!, ROSEN_X0, 2; nu0 = 1.0)
+        # a duplicated parameter makes JᵀJ singular; with λ₀ = 1e-90 the first trials fail, and λ
+        # must reach a useful size within max_reject rejections (it stayed at ~0 before)
+        dup!(r, x) = (u = x[1] + x[3]; r[1] = 10 * (x[2] - u^2); r[2] = 1 - u; r)
+        res = levenberg_marquardt(dup!, [-1.2, 1.0, 0.5], 2; lambda0 = 1e-90)
+        @test res.converged
+        @test res.minimizer[1] + res.minimizer[3] ≈ 1 atol = 1e-8
+        # the same in BigFloat, where a singular LU used to throw SingularException
+        res = levenberg_marquardt(dup!, BigFloat[-1.2, 1, 0.5], 2; lambda0 = 1e-90)
+        @test res.converged
+        D = NT._factorize!(zeros(BigFloat, 2, 2), BigFloat[1 1; 1 1], ones(BigFloat, 2), BigFloat(1e-90))
+        @test all(isnan, NT._solve!(D, BigFloat[1, 2]))
+    end
+
     @testset "bad start" begin
         res = levenberg_marquardt((r, x) -> (r[1] = NaN; r), [1.0], 1)
         @test res.status === :bad_start && !res.converged && res.iterations == 0
         res = levenberg_marquardt((r, x) -> (r[1] = 1.0; r), [1.0], 1)    # J ≡ 0
         @test res.status === :bad_start
+        # a DomainError at x0 is a bad start in the out-of-place form too (it used to propagate)
+        res = levenberg_marquardt(x -> [log(x[1]) + 3], [-1.0])
+        @test res.status === :bad_start && !res.converged
+        # the callback still hears :done
+        phases = Symbol[]
+        levenberg_marquardt((r, x) -> (r[1] = NaN; r), [1.0], 1; callback = i -> (push!(phases, i.phase); false))
+        @test phases == [:done]
     end
 
     @testset "Jacobian barrier at a trial point" begin
@@ -154,10 +179,20 @@ const ROSEN_X0 = [-1.2, 1.0]
     end
 
     @testset "geodesic guard falls back without touching λ" begin
-        # From a cold start on Rosenbrock the guard fails at least once; the solve still converges.
+        # From a cold start on Rosenbrock the guard both fails and passes; the solve converges.
         res = levenberg_marquardt(rosen!, ROSEN_X0, 2)
         @test res.geodesic_skipped > 0 && res.geodesic_used > 0
         @test res.converged
+        # geo_alpha = 0 makes every guard fail. A fallback takes the plain step and leaves λ alone,
+        # so the trajectory must be exactly plain LM's; only the probe calls differ.
+        λs(kw) = (l = Float64[]; r = levenberg_marquardt(rosen!, ROSEN_X0, 2; kw...,
+                  callback = i -> (i.phase === :iter && push!(l, i.lambda); false)); (r, l))
+        guarded, λg = λs((; geo_alpha = 0.0))
+        plain, λp = λs((; geodesic = false))
+        @test guarded.geodesic_used == 0 && guarded.geodesic_skipped > 0
+        @test λg == λp
+        @test guarded.minimizer == plain.minimizer && guarded.rejections == plain.rejections
+        @test guarded.f_calls > plain.f_calls                       # the failed probes
     end
 
     @testset "a damping-limited crawl recovers" begin
@@ -231,11 +266,19 @@ const ROSEN_X0 = [-1.2, 1.0]
         @test D == [4.0, 1.0]                       # a never-seen (zero) diagonal falls back to 1
         NT._scaling!(D, Dhist, :max_jacobian, 0.1, [1.0 0; 0 9.0])
         @test D == [4.0, 9.0]
-        # with uphill steps the result is the best point visited, not the last
+        # with uphill steps the result is the best point visited, not the last: stop a run right
+        # after its first uphill step (max_iter) and it must return the point before that step
         seen = Float64[]
-        res = levenberg_marquardt(rosen!, [-3.0, -4.0], 2; uphill = 2,
-                                  callback = i -> (i.phase !== :done && push!(seen, i.resnorm); false))
-        @test res.resnorm <= minimum(seen)
+        levenberg_marquardt(rosen!, [-3.0, -4.0], 2; uphill = 2,
+                            callback = i -> (i.phase === :iter && push!(seen, i.resnorm); false))
+        k = findfirst(i -> seen[i] > seen[i-1], 2:length(seen))
+        @test k !== nothing                                          # the run does take an uphill step
+        if k !== nothing
+            k += 1                                                   # index into seen of that step
+            res = levenberg_marquardt(rosen!, [-3.0, -4.0], 2; uphill = 2, max_iter = k)
+            @test res.status === :max_iter
+            @test res.resnorm == minimum(seen[1:k]) < seen[k]
+        end
         # λ₀ = lambda0_rel · maxᵢ (JᵀJ)ᵢᵢ/Dᵢ: dimensionless for Marquardt D, max diag(JᵀJ) for D = I
         λ0(kw) = (l = Ref(NaN); levenberg_marquardt(rosen!, ROSEN_X0, 2; kw...,
                   callback = i -> (i.phase === :init && (l[] = i.lambda); false)); l[])
@@ -265,6 +308,10 @@ const ROSEN_X0 = [-1.2, 1.0]
         res = levenberg_marquardt(rosen!, ROSEN_X0, 2; callback = cb)
         @test res.status === :callback && res.iterations == 3
         @test first(phases) === :init && last(phases) === :done && count(==(:iter), phases) == 3
+        # info.x is a copy: iterates kept from the callback stay distinct
+        xs = Vector{Float64}[]
+        res = levenberg_marquardt(rosen!, ROSEN_X0, 2; callback = i -> (i.phase === :iter && push!(xs, i.x); false))
+        @test length(unique(xs)) == length(xs) && xs[end] == res.minimizer && xs[end] !== res.minimizer
     end
 
     @testset "generic element types" begin

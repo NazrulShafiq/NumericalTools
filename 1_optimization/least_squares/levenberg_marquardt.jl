@@ -356,6 +356,21 @@ function _factorize!(M, A, D, λ)
 end
 
 # Dhist holds the running maximum of diag(JᵀJ) for :max_jacobian (zeros at the start).
+# v ← fact \ v, or NaNs if the factorization failed: a failed LU becomes a rejected step (the
+# "step not finite" path) instead of an exception, which generic types such as BigFloat throw.
+function _solve!(fact, v)
+    if fact isa LU && !issuccess(fact)
+        return fill!(v, eltype(v)(NaN))
+    end
+    try
+        ldiv!(fact, v)
+    catch err
+        err isa SingularException || rethrow()
+        fill!(v, eltype(v)(NaN))
+    end
+    return v
+end
+
 function _scaling!(D, Dhist, scaling::Symbol, floor, A)
     T = eltype(D)
     if scaling === :identity
@@ -451,6 +466,17 @@ function _stall_status(pred_gn, relx_gn, resnorm, o)
     return :stalled, _LM_MESSAGES.stalled
 end
 
+# minᵢ A_ii / D_i over finite positive entries (floatmin if there are none)
+function _min_positive_ratio(A, D)
+    T = eltype(A)
+    best = T(Inf)
+    @inbounds for i in axes(A, 1)
+        q = A[i, i] / D[i]
+        (isfinite(q) && q > 0 && q < best) && (best = q)
+    end
+    return isfinite(best) ? best : floatmin(T)
+end
+
 # Transtrum & Sethna's uphill test: accept ft ≥ f if the step continues the last accepted one,
 # β = cos(d, d_prev) > 0, and (1 − β)^b · ft < f.
 function _uphill_ok(b, d, dprev, ft, f)
@@ -461,8 +487,14 @@ function _uphill_ok(b, d, dprev, ft, f)
     return β > 0 && (1 - β)^b * ft < f
 end
 
-# Raise λ after a rejected trial.
-@inline _bump(rule::Symbol, λ, ν) = rule === :nielsen ? (λ * ν, 2ν) : (λ * 10, ν)
+# Raise λ after a rejected trial, from at least λmin = √eps·minᵢ (JᵀJ)ᵢᵢ/Dᵢ (over nonzero diagonals):
+# a rejection says λ was too small, and one that decayed (or was set) to almost nothing must still
+# grow to a useful size within max_reject rejections (√eps, not eps: BigFloat needs it). A floor at
+# eps·max instead overrides the tiny λ that badly scaled problems need (NIST MGH10).
+@inline function _bump(rule::Symbol, λ, ν, λmin)
+    λ = max(λ, λmin)
+    return rule === :nielsen ? (λ * ν, 2ν) : (λ * 10, ν)
+end
 
 # ---------------------------------------------------------------------------------------------
 # Tracing and callback
@@ -480,7 +512,7 @@ _callback_stop(::Nothing, info) = false
 _callback_stop(cb, info) = cb(info) === true
 
 _cb_info(phase, it, x, resnorm, g, stepsize, λ, ρ, ctr, rejections) =
-    (phase = phase, iteration = it, x = x, resnorm = resnorm, firstorderopt = norm(g, Inf),
+    (phase = phase, iteration = it, x = copy(x), resnorm = resnorm, firstorderopt = norm(g, Inf),
      stepsize = stepsize, lambda = λ, rho = ρ, f_calls = ctr.f, jacobian_calls = ctr.jacobian,
      rejections = rejections)
 
@@ -576,7 +608,8 @@ Other
 - `callback = nothing`: a function `info -> Bool`, called with a NamedTuple `info`. Its fields:
   `phase` (`:init`, `:iter` after each accepted step, or `:done`), `iteration`, `x`, `resnorm`,
   `firstorderopt`, `stepsize`, `lambda`, `rho`, `f_calls`, `jacobian_calls` and `rejections`.
-  Returning `true` stops the solve with status `:callback`.
+  Returning `true` stops the solve with status `:callback`. `info.x` is a copy, safe to keep. On
+  `:bad_start` the callback is called once, with `phase = :done`.
 - `show_trace = false`: print one line per trial, in the format rc_lm prints.
 
 # Status (rc_lm exitflag in brackets)
@@ -626,6 +659,11 @@ function levenberg_marquardt(f!, x0::AbstractVector, m::Integer;
         throw(ArgumentError("scaling must be :identity, :jacobian, :floored or :max_jacobian, got :$scaling"))
     uphill >= 0 || throw(ArgumentError("uphill must be ≥ 0, got $uphill"))
     stall_steps >= 1 || throw(ArgumentError("stall_steps must be ≥ 1, got $stall_steps"))
+    (lambda0 === nothing || (isfinite(lambda0) && lambda0 > 0)) ||
+        throw(ArgumentError("lambda0 must be positive and finite (or nothing), got $lambda0"))
+    (isfinite(lambda0_rel) && lambda0_rel > 0) ||
+        throw(ArgumentError("lambda0_rel must be positive and finite, got $lambda0_rel"))
+    nu0 > 1 || throw(ArgumentError("nu0 must be > 1, got $nu0"))
 
     T = float(eltype(x0))
     x = Vector{T}(x0)                          # always a copy: x0 is never written
@@ -675,11 +713,26 @@ struct _OutOfPlaceAvv{F}
 end
 (w::_OutOfPlaceAvv)(a, x, v) = copyto!(a, w.a(x, v))
 
-function levenberg_marquardt(f, x0::AbstractVector; jacobian = :forwarddiff, avv = :finite, kwargs...)
-    m   = length(f(x0))
+function levenberg_marquardt(f, x0::AbstractVector; jacobian = :forwarddiff, avv = :finite,
+                             callback = nothing, kwargs...)
+    T  = float(eltype(x0))
+    xT = Vector{T}(x0)
+    r0 = try
+        f(xT)                                 # finds m; a DomainError here is a bad start, as in place
+    catch err
+        err isa DomainError || rethrow()
+        nothing
+    end
+    if r0 === nothing
+        callback === nothing || callback(_cb_info(:done, 0, xT, T(NaN), T[], zero(T), T(NaN), T(NaN),
+                                                  _LMCounters(1, 0), 0))
+        return LMResult{T}(xT, T(NaN), T[], Matrix{T}(undef, 0, length(xT)), false, :bad_start,
+                           _LM_MESSAGES.bad_start, 0, 0, 1, 0, 0, 0, 0, T(NaN), T(NaN))
+    end
+    m   = length(r0)
     jac = jacobian isa Symbol ? jacobian : _OutOfPlaceJacobian(jacobian)
     av  = avv isa Symbol ? avv : _OutOfPlaceAvv(avv)
-    return levenberg_marquardt(_OutOfPlaceResidual(f), x0, m; jacobian = jac, avv = av, kwargs...)
+    return levenberg_marquardt(_OutOfPlaceResidual(f), xT, m; jacobian = jac, avv = av, callback, kwargs...)
 end
 
 # ---------------------------------------------------------------------------------------------
@@ -718,6 +771,7 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
     if !(isfinite(resnorm) && _jacobian!(J, jac, f!, x, r, ctr) && _jacobian_ok(J))
         status = :bad_start; msg = _LM_MESSAGES.bad_start
         o.show_trace && println(@sprintf("levenberg_marquardt: start point is a barrier point (resnorm %.3e) -- nothing to optimise", resnorm))
+        CB !== Nothing && callback(_cb_info(:done, 0, x, resnorm, fill(T(NaN), n), stepsize, λ, ρ, ctr, 0))
         return LMResult{T}(x, resnorm, r, J, false, status, msg, 0, 0, ctr.f, ctr.jacobian, 0, 0, 0,
                            λ, T(NaN))
     end
@@ -778,15 +832,16 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
             status = :max_evals; msg = _LM_MESSAGES.max_evals; break
         end
         _scaling!(D, Dhist, o.scaling, o.scaling_floor, A)
+        λmin = sqrt(eps(T)) * _min_positive_ratio(A, D)
 
         nrej = 0; accepted = false; uphill_step = false
         geo_state = 0; geo_ratio = T(NaN); ft = T(NaN)
         while !accepted
             fact = _factorize!(M, A, D, λ)
             @. d = -g
-            ldiv!(fact, d)
+            _solve!(fact, d)
             if !all(isfinite, d)
-                λ, ν = _bump(o.rule, λ, ν); nrej += 1; rejections += 1
+                λ, ν = _bump(o.rule, λ, ν, λmin); nrej += 1; rejections += 1
                 o.show_trace && println(@sprintf("  it %4d  REJ  (step not finite)  lambda -> %.3e", iterations + 1, λ))
                 if nrej >= o.max_reject
                     status = :max_reject; msg = _LM_MESSAGES.max_reject; break
@@ -811,7 +866,7 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
                     _avv!(rdd, av, f!, x, d, r, J, ctr)
                     mul!(d2, transpose(J), rdd)
                     @. d2 = -d2
-                    ldiv!(fact, d2)
+                    _solve!(fact, d2)
                     geo_ratio = 2 * norm(d2) / max(norm(d), floatmin(T))
                     if all(isfinite, d2) && geo_ratio <= o.geo_alpha
                         @. step = d + d2 / 2
@@ -843,7 +898,7 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
                 end
             end
             if !accepted
-                λ, ν = _bump(o.rule, λ, ν); nrej += 1; rejections += 1
+                λ, ν = _bump(o.rule, λ, ν, λmin); nrej += 1; rejections += 1
                 barrier && (jac_failures += 1)
                 if o.show_trace
                     note = _geo_note(geo_state, geo_ratio, o.geo_alpha, o.geo_retry, geo_wait)
@@ -894,7 +949,8 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
         if o.show_trace
             println(@sprintf("  it %4d  %s  resnorm %.6e  opt %.3e  step %.3e  lambda %.3e  rho %.3f%s  rej-before %d   [f %d, J %d]",
                              iterations, uphill_step ? "ACC (uphill)" : "ACC", resnorm, norm(g, Inf), stepsize, λ, ρ,
-                             _geo_note(geo_state, geo_ratio, o.geo_alpha, o.geo_retry, geo_wait),
+                             _geo_note(geo_state, geo_ratio, o.geo_alpha, o.geo_retry,
+                                       geo_state == 3 ? geo_wait + 1 : geo_wait),   # count at the trial, as rc_lm
                              nrej, ctr.f, ctr.jacobian))
         end
         if CB !== Nothing &&
