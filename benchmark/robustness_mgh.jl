@@ -15,7 +15,7 @@
 using NumericalTools, LsqFit, NonlinearSolve, NLSProblems, ForwardDiff, LinearAlgebra, Printf, Statistics
 const NM = NLSProblems.NLPModels
 
-include(joinpath(@__DIR__, "..", "test", "1_optimization", "nist_strd.jl"))
+include(joinpath(@__DIR__, "..", "test", "1_optimization", "1a_localsolver", "nist_strd.jl"))
 
 mutable struct Counter
     f::Int

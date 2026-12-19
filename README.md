@@ -10,7 +10,7 @@ A Julia package of numerical methods for empirical IO estimation.
 |---|---|
 | `src/NumericalTools.jl` | module entry point: includes one entry file per category |
 | `0_seeding/` … `4_differentiation/` | source, by category; each has an entry file (e.g. `1_optimization/optimization.jl`) |
-| `1_optimization/least_squares/levenberg_marquardt.jl` | LM with Nielsen damping and geodesic acceleration (port of Weatherization's `rc_lm.m`) |
+| `1_optimization/1a_localsolver/levenberg_marquardt.jl` | local solver: LM with Nielsen damping and geodesic acceleration (port of Weatherization's `rc_lm.m`) |
 | `test/` | `runtests.jl`, plus tests mirroring the category folders; NIST StRD data in `test/data/nist_strd/` |
 
 ### Setup and tests

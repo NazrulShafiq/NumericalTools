@@ -7,7 +7,7 @@
 #     LRE(b, c) = -log10(|b - c| / |c|),
 # the number of correct significant digits (capped at 11, the digits NIST certifies).
 
-const NIST_DIR = joinpath(@__DIR__, "..", "data", "nist_strd")
+const NIST_DIR = joinpath(@__DIR__, "..", "..", "data", "nist_strd")
 
 struct NISTProblem
     name::String

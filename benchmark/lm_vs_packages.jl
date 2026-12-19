@@ -20,7 +20,7 @@
 
 using NumericalTools, LsqFit, NonlinearSolve, ForwardDiff, LinearAlgebra, Printf, Statistics
 
-include(joinpath(@__DIR__, "..", "test", "1_optimization", "nist_strd.jl"))
+include(joinpath(@__DIR__, "..", "test", "1_optimization", "1a_localsolver", "nist_strd.jl"))
 
 const TARGET = 6.0
 

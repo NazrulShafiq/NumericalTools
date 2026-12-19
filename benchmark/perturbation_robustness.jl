@@ -14,7 +14,7 @@
 using NumericalTools, NonlinearSolve, NLSProblems, ForwardDiff, LinearAlgebra, Printf, Random
 const NM = NLSProblems.NLPModels
 
-include(joinpath(@__DIR__, "..", "test", "1_optimization", "nist_strd.jl"))
+include(joinpath(@__DIR__, "..", "test", "1_optimization", "1a_localsolver", "nist_strd.jl"))
 
 const K = 30
 
