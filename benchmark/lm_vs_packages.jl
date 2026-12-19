@@ -75,6 +75,10 @@ function nls(c, alg, kw)
 end
 
 const TIGHT_LSQ = (; x_tol = 1e-14, g_tol = 1e-14, maxIter = 100_000)
+# Iteration caps are the same in both passes: ours max_iter = 10_000 accepted steps, NonlinearSolve
+# maxiters = 10_000, LsqFit maxIter = 100_000 (it counts rejected trials too). LsqFit's own default
+# of 1000 made 3 of its default-pass failures pure budget failures.
+const LSQ_CAP = (; maxIter = 100_000)
 const TIGHT_NLS = (; abstol = 1e-14, reltol = 1e-14)
 
 const SOLVERS = [
@@ -84,8 +88,8 @@ const SOLVERS = [
     "NT geodesic, Marquardt D" => (c, t) -> nt(c, (; scaling = :jacobian)),
     "NT geodesic, floored D"   => (c, t) -> nt(c, (; scaling = :floored)),
     "NT plain, Marquardt D"    => (c, t) -> nt(c, (; geodesic = false, scaling = :jacobian)),
-    "LsqFit plain"             => (c, t) -> lsq(c, t ? TIGHT_LSQ : (;)),
-    "LsqFit geodesic (exact r'')" => (c, t) -> lsq(c, t ? (; TIGHT_LSQ..., avv! = c.avv!) : (; avv! = c.avv!)),
+    "LsqFit plain"             => (c, t) -> lsq(c, t ? TIGHT_LSQ : LSQ_CAP),
+    "LsqFit geodesic (exact r'')" => (c, t) -> lsq(c, t ? (; TIGHT_LSQ..., avv! = c.avv!) : (; LSQ_CAP..., avv! = c.avv!)),
     "NonlinearSolve LM geodesic" => (c, t) -> nls(c, LevenbergMarquardt(), t ? TIGHT_NLS : (;)),
     "NonlinearSolve LM plain"  => (c, t) -> nls(c, LevenbergMarquardt(disable_geodesic = Val(true)),
                                                 t ? TIGHT_NLS : (;)),
@@ -102,7 +106,10 @@ function run_one(solve, c, tight)
         (fill(NaN, length(c.x0)), false)
     end
     digits = all(isfinite, x) ? min_lre(x, c.prob.certified) : 0.0
-    return (; digits, conv, evals = evals(c.pr), f = c.pr.f, j = c.pr.j, a = c.pr.a, reached = c.pr.reached)
+    # the final iterate counts too: LsqFit takes no Jacobian at the point its last accepted step
+    # reaches, so the j! probe alone missed 13 of its runs that end with ≥ 6 digits
+    reached = c.pr.reached < 0 && digits >= TARGET ? evals(c.pr) : c.pr.reached
+    return (; digits, conv, evals = evals(c.pr), f = c.pr.f, j = c.pr.j, a = c.pr.a, reached)
 end
 
 function bench(solve, c, tight)

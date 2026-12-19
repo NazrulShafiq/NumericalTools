@@ -8,7 +8,8 @@
 #   julia --project=benchmark benchmark/perturbation_robustness.jl
 #
 # Per case and solver: solved / K, and "false" = runs that claimed convergence at a point that is
-# not stationary, measured scale-free by  ‖Jᵀr‖∞ / (‖J‖_F ‖r‖) > 1e-6.
+# not stationary, by MINPACK's column cosine  maxⱼ |Jⱼᵀr| / (‖Jⱼ‖ ‖r‖) > 1e-6  (invariant to the
+# scaling of each parameter; ‖Jᵀr‖∞ / (‖J‖_F ‖r‖) was not, and missed Powell badly scaled).
 
 using NumericalTools, NonlinearSolve, NLSProblems, ForwardDiff, LinearAlgebra, Printf, Random
 const NM = NLSProblems.NLPModels
@@ -43,7 +44,7 @@ end
 # best known minima (MGH paper; f = ‖r‖²)
 CASES = [
     [nist_case(n, s) for n in ("MGH09", "Thurber", "BoxBOD", "Rat42", "MGH10", "Eckerle4", "Rat43", "Bennett5", "MGH17", "Lanczos1") for s in (1, 2)];
-    mgh_case(1, 10, 0.0); mgh_case(7, 10, 0.0); mgh_case(10, 1, 87.9458); mgh_case(12, 10, 0.0);
+    mgh_case(1, 10, 0.0); mgh_case(3, 10, 0.0); mgh_case(7, 10, 0.0); mgh_case(10, 1, 87.9458); mgh_case(12, 10, 0.0);
     mgh_case(14, 10, 0.0); mgh_case(18, 1, 0.0); mgh_case(19, 1, 0.0401377); mgh_case(21, 10, 0.0)
 ]
 
@@ -51,7 +52,8 @@ function stationarity(c, x)
     all(isfinite, x) || return Inf
     r = zeros(c.m); J = zeros(c.m, length(x))
     c.f!(r, x); c.j!(J, x)
-    return norm(J' * r, Inf) / max(norm(J) * norm(r), floatmin())
+    norm(r) < 1e-10 && return 0.0                    # a zero residual is stationary
+    return maximum(abs(dot(view(J, :, j), r)) / max(norm(view(J, :, j)) * norm(r), floatmin()) for j in axes(J, 2))
 end
 
 nt(c, x0, kw) = (r = levenberg_marquardt(c.f!, x0, c.m; jacobian = c.j!, max_iter = 10_000, kw...); (r.minimizer, r.converged))

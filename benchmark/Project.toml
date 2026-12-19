@@ -1,9 +1,11 @@
 [deps]
+FastGaussQuadrature = "442a2c76-b920-505d-bb47-c5924d526838"
 ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 LsqFit = "2fda8390-95c7-5789-9bda-21331edee243"
 NLSProblems = "7cde8186-f29c-533a-9367-b4054c592979"
 NonlinearSolve = "8913a72c-1f9b-4ce2-8d82-65094dcecaec"
 NumericalTools = "cbb191d2-5443-4526-87ec-a0a2c9a80839"
+QuadGK = "1fd47b50-473d-5c70-9696-f719f8f3bcdc"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 
 [sources]
