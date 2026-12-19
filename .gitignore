@@ -58,3 +58,7 @@ Rplots.pdf
 
 # macOS
 *.DS_Store
+
+# Julia: a package does not commit its resolved environment
+Manifest.toml
+Manifest-v*.toml

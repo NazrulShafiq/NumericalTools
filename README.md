@@ -1,5 +1,42 @@
 This repository is built on the [GentzkowLabTemplate](https://github.com/gentzkowlab/GentzkowLabTemplate), © 2024 by Matthew Gentzkow and distributed under the [MIT license](https://github.com/gentzkow/GentzkowLabTemplate/blob/main/LICENSE.txt). 
 
+## NumericalTools.jl
+
+A Julia package of numerical methods for empirical IO estimation.
+
+### Layout
+
+| Path | Contents |
+|---|---|
+| `src/NumericalTools.jl` | module entry point: includes one entry file per category |
+| `0_seeding/` … `4_differentiation/` | source, by category; each has an entry file (e.g. `1_optimization/optimization.jl`) |
+| `1_optimization/least_squares/levenberg_marquardt.jl` | LM with Nielsen damping and geodesic acceleration (port of Weatherization's `rc_lm.m`) |
+| `test/` | `runtests.jl`, plus tests mirroring the category folders; NIST StRD data in `test/data/nist_strd/` |
+
+### Setup and tests
+
+```sh
+julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
+```
+
+To use it from another project (e.g. an estimation repo): `pkg> dev /path/to/NumericalTools`.
+
+### Levenberg–Marquardt
+
+```julia
+using NumericalTools
+
+# residual r(x) in place, m = number of residuals
+f!(r, x) = (r[1] = 10 * (x[2] - x[1]^2); r[2] = 1 - x[1]; r)
+res = levenberg_marquardt(f!, [-1.2, 1.0], 2)                 # ForwardDiff Jacobian
+res = levenberg_marquardt(f!, [-1.2, 1.0], 2; jacobian = j!)  # analytic: j!(J, x) fills J
+res = levenberg_marquardt(f!, [-1.2, 1.0], 2; jacobian = :central, show_trace = true)
+res.minimizer, res.resnorm, res.converged
+```
+
+For GMM, pass `r(θ) = U * gbar(θ)` with `U = cholesky(Symmetric(W)).U`, so that ‖r‖² = ḡᵀWḡ.
+All options are documented in the docstring (`?levenberg_marquardt`).
+
 ## External links
 
 Use this section to document resources external to this repository that are part of the project.

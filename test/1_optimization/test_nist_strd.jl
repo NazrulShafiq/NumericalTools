@@ -1,0 +1,47 @@
+using NumericalTools
+using Test
+
+include("nist_strd.jl")
+
+# All 27 NIST StRD nonlinear regression problems, both starting values, in three configurations.
+#
+# Thresholds, in digits of agreement with the certified values (LRE):
+#   * parameters ≥ 5. The lowest seen when this was written (2026-12-19, Julia 1.13.5, macOS
+#     arm64) was 5.9, on ENSO's b8 (certified SD 0.51 against a value of 0.21); the default
+#     f_tol stops there, and f_tol = 0 gives 6.9. Everything else got ≥ 6.3, most 8–11.
+#   * residual sum of squares ≥ 8 (lowest seen 9.6). Lanczos1 is exempt: its certified RSS is
+#     1.4e-25, below what Float64 can represent at the certified parameters (4e-21 there), so
+#     it gets resnorm ≤ 1e-20 instead.
+const NIST_CONFIGS = [
+    "geodesic, finite-difference r''" => (;),
+    "geodesic, ForwardDiff r''"       => (; avv = :forwarddiff),
+    "plain Nielsen LM"                => (; geodesic = false),
+]
+
+@testset "NIST StRD nonlinear regression" begin
+    problems = [read_nist(name) for name in NIST_NAMES]
+    @testset "data files parse" begin
+        @test length(problems) == 27
+        for p in problems
+            @test length(p.start1) == length(p.start2) == length(p.certified) >= 2
+            @test length(p.response) == size(p.X, 1) > 0
+            @test isfinite(p.certified_rss)
+        end
+    end
+    for (label, kw) in NIST_CONFIGS
+        @testset "$label" begin
+            for p in problems, start in (1, 2)
+                @testset "$(p.name) start $start" begin
+                    res = solve_nist(p, start; kw...)
+                    @test res.converged
+                    @test min_lre(res.minimizer, p.certified) >= 5
+                    if p.certified_rss < 1e-20
+                        @test res.resnorm <= 1e-20
+                    else
+                        @test lre(res.resnorm, p.certified_rss) >= 8
+                    end
+                end
+            end
+        end
+    end
+end
