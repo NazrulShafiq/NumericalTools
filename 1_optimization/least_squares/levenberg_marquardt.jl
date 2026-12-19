@@ -24,18 +24,31 @@
 #     first-order optimality.
 #   * Step and function tolerances are relative.
 #
-# Additionally:
-#   * (from cue_solve_tr.m) if, after a rejection, the plain LM step is already below x_tol before
-#     it is evaluated, no representable progress is left and the solve stops with :x_tol.
-#   * A DAMPING-LIMITED accepted step (λ dᵀDd > dᵀJᵀJd: the step is small because λ is large, not
-#     because the problem has converged) never triggers x_tol or f_tol. Without this, a badly
-#     scaled valley (MGH's Powell badly scaled from 10·x₀) "converged" in 3 iterations with the
-#     gradient still at 4e-6.
-#   * λ₀ = lambda0_rel · maxᵢ (JᵀJ)ᵢᵢ / Dᵢ, the same as rc_lm's for D = I and dimensionless for the
-#     Marquardt-type scalings (rc_lm scaled λ₀ by max diag(JᵀJ) for every D).
-#   * Options rc_lm does not have, all off by default: `scaling = :max_jacobian` (D = running
-#     maximum of diag(JᵀJ), Transtrum & Sethna's and MINPACK's choice) and `uphill`
-#     (Transtrum & Sethna's acceptance of uphill steps along the previous direction).
+# Convergence tests are NL2SOL's (Dennis, Gay & Welsch 1981), not rc_lm's: they judge the
+# UNDAMPED Gauss–Newton step h of the model at the current point, (JᵀJ + μI) h = −Jᵀr with a tiny
+# ridge μ = n·eps·max diag(JᵀJ), checked at the top of every iteration:
+# Every test also needs stagnation: the last accepted step changed ‖r‖² by at most f_tol·‖r‖².
+#   * f_tol, relative function convergence: the reduction of ‖r‖² that h predicts is at most
+#     f_tol·‖r‖². rc_lm tested only the realized change, which a large λ makes small without
+#     convergence (MGH Powell badly scaled from 10·x₀). The model alone is not enough either: where
+#     JᵀJ misstates the curvature (NIST MGH10's saturated exponentials) it calls a point stationary
+#     while LM is still making progress, which stagnation vetoes.
+#   * x_tol, X-convergence: every component of h is below x_tol relative to that parameter,
+#     |hᵢ| ≤ x_tol·(|xᵢ| + |xᵢ + hᵢ| + eps‖x‖∞). rc_lm compared the damped step with ‖x‖, which
+#     fired while ‖r‖² was still falling by orders of magnitude (MGH Meyer).
+#   * a crawl, ‖r‖² moving by less than √f_tol over stall_steps accepted steps while λ is not
+#     falling, ends the solve as :stalled (MGH Biggs EXP6 from 100·x₀ otherwise crawled for 10,000
+#     iterations; a better path reaches its global minimum 0, so this is not convergence).
+#   The ridge keeps numerically null directions of J, where Jᵀr is only rounding noise, from
+#   faking or blocking the tests.
+# A trial that is rejected, after which even the damped step is below x_tol (componentwise), means
+# no progress is left. That is convergence only at the rounding limit (h predicts less than √f_tol
+# relative, or is below √x_tol); otherwise the solve ends :stalled, NOT converged (Powell badly
+# scaled from 10·x₀, where rc_lm-style tests reported :x_tol at a non-stationary point).
+# Also: λ₀ = lambda0_rel · maxᵢ (JᵀJ)ᵢᵢ / Dᵢ, the same as rc_lm's for D = I and dimensionless for
+# the Marquardt-type scalings; and two options rc_lm does not have, both off by default:
+# `scaling = :max_jacobian` (D = running maximum of diag(JᵀJ), Transtrum & Sethna's and MINPACK's
+# choice) and `uphill` (Transtrum & Sethna's acceptance of uphill steps along the previous one).
 
 # ---------------------------------------------------------------------------------------------
 # Result
@@ -114,6 +127,7 @@ struct LMOptions{T<:AbstractFloat}
     geo_retry::Int
     max_reject::Int
     uphill::T               # 0 = only downhill steps (rc_lm); b > 0 = Transtrum's uphill rule
+    stall_steps::Int        # consecutive stagnant accepted steps that end the solve as :stalled
     g_tol::T
     x_tol::T
     f_tol::T
@@ -130,9 +144,11 @@ end
 
 const _LM_MESSAGES = (
     g_tol      = "first-order optimality ‖Jᵀr‖∞ below g_tol",
-    x_tol      = "step below x_tol (relative)",
-    x_tol_pre  = "LM step below x_tol before evaluation: no representable progress left",
-    f_tol      = "relative change in resnorm below f_tol",
+    x_tol      = "X-convergence: ‖r‖² stagnated and every component of the Gauss–Newton step is below x_tol relative to x",
+    x_tol_floor = "X-convergence at the rounding limit: no step lowers ‖r‖², and the Gauss–Newton step is below √x_tol relative to x",
+    f_tol      = "relative function convergence: ‖r‖² stagnated and the Gauss–Newton step predicts a relative reduction below f_tol",
+    f_tol_floor = "relative function convergence at the rounding limit: no step lowers ‖r‖², and the Gauss–Newton step predicts a relative reduction below √f_tol",
+    stalled    = "stalled, NOT converged: no progress (rejected steps down to x_tol, or ‖r‖² moving by less than √f_tol over stall_steps accepted steps) although the Gauss–Newton model predicts a reduction (narrow or flat valley, weakly identified parameters, inaccurate Jacobian or noisy residual)",
     max_iter   = "max_iter accepted steps reached",
     max_evals  = "max_evals function evaluations reached",
     max_reject = "max_reject consecutive rejections",
@@ -382,6 +398,59 @@ function _max_positive_ratio(A, D)
     return best
 end
 
+function _max_finite_diag(A)
+    T = eltype(A)
+    best = floatmin(T)
+    @inbounds for i in axes(A, 1)
+        a = A[i, i]
+        (isfinite(a) && a > best) && (best = a)
+    end
+    return best
+end
+
+# maxᵢ |vᵢ| / (|xᵢ| + |xᵢ + vᵢ| + s), s = eps·‖x‖∞: the move x → x + v relative to each parameter's
+# own size (componentwise, so no parameter's scale swamps another's); components below the rounding
+# floor s are judged in absolute terms.
+function _relstep(v, x)
+    T = eltype(v)
+    s = eps(T) * max(norm(x, Inf), floatmin(T))
+    q = zero(T)
+    @inbounds for i in eachindex(v)
+        q = max(q, abs(v[i]) / (abs(x[i]) + abs(x[i] + v[i]) + s))
+    end
+    return q
+end
+
+# The Gauss–Newton step h of the model with a tiny ridge, (JᵀJ + μI) h = −Jᵀr, μ = 16n·eps·max diag(JᵀJ)
+# (the factor keeps JᵀJ + μI safely positive definite under rounding). Returns
+#   pred    the reduction of ½‖r‖² the model predicts for h, as ½(−gᵀh + μ‖h‖²): both terms ≥ 0,
+#           whereas −gᵀh − ½hᵀJᵀJh cancels catastrophically when JᵀJ is huge (MGH Meyer)
+#   relx    h's componentwise relative size (see _relstep)
+# Uses M as workspace; all Inf if the solve fails, so that no test passes.
+function _gauss_newton_tests!(h, Ah, M, A, g, x)
+    T = eltype(h)
+    μ = 16 * length(h) * eps(T) * _max_finite_diag(A)
+    copyto!(M, A)
+    @inbounds for i in axes(M, 1)
+        M[i, i] += μ
+    end
+    C = cholesky!(Hermitian(M, :U), NoPivot(); check = false)
+    issuccess(C) || return T(Inf), T(Inf)
+    @. h = -g
+    ldiv!(C, h)
+    all(isfinite, h) || return T(Inf), T(Inf)
+    pred = (-dot(g, h) + μ * dot(h, h)) / 2
+    return max(pred, zero(T)), _relstep(h, x)
+end
+
+# No progress is left (a stall). Converged only at the rounding limit: h predicts less than √f_tol
+# relative, or is below √x_tol; otherwise :stalled.
+function _stall_status(pred_gn, relx_gn, resnorm, o)
+    pred_gn <= sqrt(o.f_tol) * resnorm / 2 && return :f_tol, _LM_MESSAGES.f_tol_floor
+    relx_gn <= sqrt(o.x_tol) && return :x_tol, _LM_MESSAGES.x_tol_floor
+    return :stalled, _LM_MESSAGES.stalled
+end
+
 # Transtrum & Sethna's uphill test: accept ft ≥ f if the step continues the last accepted one,
 # β = cos(d, d_prev) > 0, and (1 − β)^b · ft < f.
 function _uphill_ok(b, d, dprev, ft, f)
@@ -469,22 +538,38 @@ Damping
 - `uphill = 0`: only steps that lower ``‖r‖²`` are accepted (rc_lm). With `uphill = b > 0`, a
   step that raises it is also accepted if it continues the previous accepted step,
   `β = cos(d, d_prev) > 0`, and `(1 − β)^b ‖r_trial‖² < ‖r‖²` (Transtrum & Sethna 2012, §4;
-  `b` = 1 or 2). The result is then the best point visited, not the last.
+  `b` = 1 or 2). Only moves that change x and strictly raise ``‖r‖²`` qualify, and λ is unchanged
+  after one. A run that ends above the best point it visited goes back there and finishes
+  downhill (after a `max_iter`/`max_evals`/callback stop it just returns that point), so the
+  result is the best point visited.
 
 Geodesic acceleration
 - `geo_h = 0.1`: finite-difference fraction of the step (used only with `avv = :finite`).
 - `geo_alpha = 0.75`: the guard on `2‖d₂‖/‖d‖`.
 - `geo_retry = 3`: accepted steps to wait before probing again after a guard failure.
 
-Stopping
+Stopping. The tests judge the Gauss–Newton step h at the current point, not the damped step, so
+that a large λ can neither fake nor block them (after NL2SOL). h solves `(JᵀJ + μI) h = −Jᵀr`,
+with a tiny ridge `μ = 16n·eps·max diag(JᵀJ)`. The f_tol and x_tol tests also require
+stagnation: the last accepted step changed ``‖r‖²`` by at most `f_tol·‖r‖²`. All the tests run at
+the start of every iteration.
 - `g_tol = 1e-14`: stop when ``‖Jᵀr‖∞ ≤`` `g_tol`.
-- `x_tol = 1e-14`: stop when an accepted step has `‖step‖ ≤ x_tol·max(‖x‖, 1)`, or when, after a
-  rejection, the plain LM step is already that small before it is evaluated.
-- `f_tol = 1e-14`: stop when an accepted step changes `resnorm` by at most `f_tol·resnorm`.
-- Neither the x_tol nor the f_tol test applies to a damping-limited step (`λ dᵀDd > dᵀJᵀJd`):
-  that step is small because λ is large, not because x has converged.
+- `f_tol = 1e-14`: relative function convergence. On stagnation, stop when the reduction of
+  ``‖r‖²`` that h predicts is at most `f_tol·‖r‖²`.
+- `x_tol = 1e-14`: X-convergence. On stagnation, stop when every component of h is at most
+  `x_tol` relative to its parameter: `|hᵢ| ≤ x_tol·(|xᵢ| + |xᵢ + hᵢ| + eps·‖x‖∞)`.
+- `stall_steps = 10`: the solve stops as `:stalled` when, over this many accepted steps,
+  ``‖r‖²`` moved by less than `√f_tol` (relative) while h still predicts a relative reduction
+  above `√f_tol`, and λ did not shrink by more than `3^(stall_steps/2)`. The run is crawling along
+  a flat or narrow valley; it is neither a slow but genuine convergence nor a damping-limited run
+  that is recovering as λ falls.
 - `max_iter = 400`: accepted steps.
 - `max_evals = 100_000`: bound on `f_calls + jacobian_calls`.
+- After a rejection, if even the damped step is below `x_tol` componentwise, no progress is left.
+  That counts as converged only at the rounding limit:
+  - `:f_tol` if h predicts a relative reduction below `√f_tol`;
+  - `:x_tol` if h is below `√x_tol`;
+  - otherwise `:stalled`, which is not convergence.
 
 Other
 - `jacobian_check = true`: reject a trial whose Jacobian is non-finite or all zero.
@@ -496,9 +581,16 @@ Other
 
 # Status (rc_lm exitflag in brackets)
 
-`:g_tol` [1], `:x_tol` [2], `:f_tol` [3] mean converged. The others: `:max_iter` and
-`:max_evals` [0], `:callback` [-1], `:max_reject` [-4], and `:bad_start` [-5], which means the
-residual at `x0` is non-finite or the Jacobian there is non-finite or all zero.
+`:g_tol` [1], `:x_tol` [2], `:f_tol` [3] mean converged; their tests differ from rc_lm's (see
+Stopping). The others are not converged:
+- `:max_iter` and `:max_evals` [0].
+- `:callback` [-1].
+- `:max_reject` [-4].
+- `:stalled` [no equivalent]: no progress is being made, although the model says some is
+  possible. Typical causes are a narrow or flat valley, weakly identified parameters, an
+  inaccurate Jacobian, or a noisy residual.
+- `:bad_start` [-5]: the residual at `x0` is non-finite, or the Jacobian there is non-finite or all
+  zero.
 
 A `DomainError` raised by the residual, the Jacobian or `avv` counts as a failed evaluation, and
 that point is rejected. Any other exception propagates.
@@ -518,6 +610,7 @@ function levenberg_marquardt(f!, x0::AbstractVector, m::Integer;
                              geo_retry::Integer = 3,
                              max_reject::Integer = 20,
                              uphill::Real = 0,
+                             stall_steps::Integer = 10,
                              g_tol::Real = 1e-14,
                              x_tol::Real = 1e-14,
                              f_tol::Real = 1e-14,
@@ -532,6 +625,7 @@ function levenberg_marquardt(f!, x0::AbstractVector, m::Integer;
     scaling in (:identity, :jacobian, :floored, :max_jacobian) ||
         throw(ArgumentError("scaling must be :identity, :jacobian, :floored or :max_jacobian, got :$scaling"))
     uphill >= 0 || throw(ArgumentError("uphill must be ≥ 0, got $uphill"))
+    stall_steps >= 1 || throw(ArgumentError("stall_steps must be ≥ 1, got $stall_steps"))
 
     T = float(eltype(x0))
     x = Vector{T}(x0)                          # always a copy: x0 is never written
@@ -561,7 +655,7 @@ function levenberg_marquardt(f!, x0::AbstractVector, m::Integer;
 
     opts = LMOptions{T}(rule, scaling, T(scaling_floor), lambda0 === nothing ? T(NaN) : T(lambda0),
                         T(lambda0_rel), T(nu0), T(geo_alpha), Int(geo_retry), Int(max_reject),
-                        T(uphill), T(g_tol), T(x_tol), T(f_tol), Int(max_iter), Int(max_evals),
+                        T(uphill), Int(stall_steps), T(g_tol), T(x_tol), T(f_tol), Int(max_iter), Int(max_evals),
                         jacobian_check, show_trace)
     return _lm_solve!(f!, jac, av, x, m, opts, callback)
 end
@@ -602,6 +696,11 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
     D   = ones(T, n);  Dhist = zeros(T, n)
     g   = Vector{T}(undef, n);  d = similar(g);  d2 = similar(g);  step = similar(g);  Ad = similar(g)
     dprev = zeros(T, n)                       # plain step d of the last accepted iteration (uphill)
+    hgn = similar(g);  Ahgn = similar(g)      # Gauss–Newton step for the convergence tests
+    uphill_on = o.uphill > 0
+    stagnant = false                          # the last accepted step left ‖r‖² unchanged to f_tol
+    K = o.stall_steps                         # stall window: ‖r‖² and λ after the last K+1 accepted steps
+    fwin = fill(T(NaN), K + 1);  λwin = fill(T(NaN), K + 1)
     xt  = similar(x)
     track_best = o.uphill > 0                 # uphill steps: return the best point, not the last
     xbest = track_best ? similar(x) : T[];  rbest = track_best ? similar(r) : T[]
@@ -626,6 +725,7 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
     mul!(g, transpose(J), r)
     _scaling!(D, Dhist, o.scaling, o.scaling_floor, A)
     λ = isnan(o.lambda0) ? o.lambda0_rel * _max_positive_ratio(A, D) : o.lambda0
+    fwin[1] = resnorm;  λwin[1] = λ           # "step 0"
     fbest = resnorm
     if track_best
         copyto!(xbest, x); copyto!(rbest, r); copyto!(Jbest, J)
@@ -640,9 +740,36 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
         status = :callback; msg = _LM_MESSAGES.callback
     end
 
+  while true                                  # runs twice only if an uphill run must finish downhill
     while status === :running
         if norm(g, Inf) <= o.g_tol
             status = :g_tol; msg = _LM_MESSAGES.g_tol; break
+        end
+        # Each test needs STAGNATION, the last accepted step having changed ‖r‖² by at most f_tol
+        # (relative), as well as the Gauss–Newton model's verdict: where JᵀJ misstates the true
+        # curvature (large residuals on saturated exponentials, NIST MGH10) the model can call a
+        # point stationary while LM is still making progress.
+        pred_gn, relx_gn = _gauss_newton_tests!(hgn, Ahgn, M, A, g, x)
+        if stagnant
+            if pred_gn <= o.f_tol * resnorm / 2   # pred_gn is for ½‖r‖²
+                status = :f_tol; msg = _LM_MESSAGES.f_tol; break
+            end
+            if relx_gn <= o.x_tol
+                status = :x_tol; msg = _LM_MESSAGES.x_tol; break
+            end
+        end
+        # A crawl: over the last K accepted steps ‖r‖² moved by less than √f_tol (relative) and λ did
+        # not shrink by more than 3^(K/2), so this is not a damping-limited run that is recovering
+        # (those shrink λ by up to 3 per step until the steps grow). MGH Biggs EXP6 from 100·x₀
+        # otherwise ran 10,000 iterations like this, although a better path reaches its minimum 0.
+        # Only while the model still predicts a substantial reduction: a run that is merely
+        # converging slowly along a weakly identified direction (NIST ENSO's b8) predicts little and
+        # is left to the tests above.
+        if iterations >= K && pred_gn > sqrt(o.f_tol) * resnorm / 2
+            kold = mod1(iterations - K + 1, K + 1)
+            if abs(fwin[kold] - resnorm) <= sqrt(o.f_tol) * resnorm && λ >= λwin[kold] / T(3)^(K / 2)
+                status = :stalled; msg = _LM_MESSAGES.stalled; break
+            end
         end
         if iterations >= o.max_iter
             status = :max_iter; msg = _LM_MESSAGES.max_iter; break
@@ -652,7 +779,7 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
         end
         _scaling!(D, Dhist, o.scaling, o.scaling_floor, A)
 
-        nrej = 0; accepted = false; uphill_step = false; damping_limited = false
+        nrej = 0; accepted = false; uphill_step = false
         geo_state = 0; geo_ratio = T(NaN); ft = T(NaN)
         while !accepted
             fact = _factorize!(M, A, D, λ)
@@ -666,20 +793,16 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
                 end
                 continue
             end
-            if nrej > 0 && norm(d) <= o.x_tol * max(norm(x), one(T))
-                status = :x_tol; msg = _LM_MESSAGES.x_tol_pre; break
+            # a step was rejected and even the damped step is now negligible: no progress is left,
+            # and since the Gauss–Newton tests above did not pass this is not convergence
+            if nrej > 0 && _relstep(d, x) <= o.x_tol
+                status, msg = _stall_status(pred_gn, relx_gn, resnorm, o); break
             end
 
             # predicted reduction of ½‖r‖² by the FIRST-ORDER step d: positive by construction
             mul!(Ad, A, d)
-            dAd = dot(d, Ad)
-            pred1 = -dot(d, g) - dAd / 2
+            pred1 = -dot(d, g) - dot(d, Ad) / 2
             pred1 > 0 || (pred1 = floatmin(T))
-            dDd = zero(T)
-            @inbounds for i in eachindex(d)
-                dDd += D[i] * d[i]^2
-            end
-            damping_limited = λ * dDd > dAd        # the step is short because λ is large
 
             copyto!(step, d)
             geo_state = 0; geo_ratio = T(NaN)
@@ -707,7 +830,8 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
             ft = dot(rt, rt)
             barrier = false
             downhill = isfinite(ft) && ft < resnorm
-            uphill_step = !downhill && iterations > 0 && _uphill_ok(o.uphill, d, dprev, ft, resnorm)
+            uphill_step = uphill_on && !downhill && iterations > 0 && ft > resnorm && xt != x &&
+                          _uphill_ok(o.uphill, d, dprev, ft, resnorm)
             if downhill || uphill_step
                 # take the Jacobian at the trial point BEFORE committing, and check it
                 jok = _jacobian!(Jt, jac, f!, xt, rt, ctr)
@@ -745,7 +869,8 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
         x, xt = xt, x
         r, rt = rt, r
         J, Jt = Jt, J
-        fprev = resnorm; resnorm = ft
+        stagnant = !uphill_step && resnorm - ft <= o.f_tol * ft
+        resnorm = ft
         stepsize = norm(step); iterations += 1
         copyto!(dprev, d)
         mul!(A, transpose(J), J)
@@ -754,12 +879,15 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
             fbest = resnorm
             copyto!(xbest, x); copyto!(rbest, r); copyto!(Jbest, J)
         end
-        if o.rule === :nielsen
+        if uphill_step                            # accepted for its direction, not its gain: keep λ
+            ν = o.nu0
+        elseif o.rule === :nielsen
             λ = max(λ * max(one(T) / 3, 1 - (2ρ - 1)^3), floatmin(T)); ν = o.nu0
         elseif prev_success                       # lsqnonlin: no decrease after a reject
             λ = max(λ / 10, eps(T))
         end
         prev_success = nrej == 0
+        kw = mod1(iterations + 1, K + 1);  fwin[kw] = resnorm;  λwin[kw] = λ
         geo_state == 1 && (geo_used += 1)
         geo_wait > 0 && (geo_wait -= 1)
 
@@ -773,25 +901,36 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
            _callback_stop(callback, _cb_info(:iter, iterations, x, resnorm, g, stepsize, λ, ρ, ctr, rejections))
             status = :callback; msg = _LM_MESSAGES.callback; break
         end
-        if !damping_limited && stepsize <= o.x_tol * max(norm(x), one(T))
-            status = :x_tol; msg = _LM_MESSAGES.x_tol; break
-        end
-        if !damping_limited && abs(fprev - resnorm) <= o.f_tol * max(resnorm, floatmin(T))
-            status = :f_tol; msg = _LM_MESSAGES.f_tol; break
-        end
     end
 
-    if track_best && fbest < resnorm              # an uphill step was the last move: go back
+    # An uphill run that ended above the best point it visited goes back there. Unless the stop was
+    # the user's or the budget's, it then finishes downhill from that point, so the status describes
+    # the point returned; after a budget stop the point is converged only if the tests pass there.
+    if track_best && fbest < resnorm
         copyto!(x, xbest); copyto!(r, rbest); copyto!(J, Jbest); resnorm = fbest
-        mul!(g, transpose(J), r)
+        mul!(A, transpose(J), J); mul!(g, transpose(J), r)
+        if uphill_on && !(status in (:callback, :max_iter, :max_evals))
+            uphill_on = false; status = :running; ν = o.nu0
+            continue
+        end
+        pred_gn, relx_gn = _gauss_newton_tests!(hgn, Ahgn, M, A, g, x)
+        if norm(g, Inf) <= o.g_tol
+            status = :g_tol; msg = _LM_MESSAGES.g_tol
+        elseif pred_gn <= o.f_tol * resnorm / 2
+            status = :f_tol; msg = _LM_MESSAGES.f_tol
+        elseif relx_gn <= o.x_tol
+            status = :x_tol; msg = _LM_MESSAGES.x_tol
+        end
     end
+    break
+  end
 
     CB !== Nothing && callback(_cb_info(:done, iterations, x, resnorm, g, stepsize, λ, ρ, ctr, rejections))
     if o.show_trace
         println(@sprintf("levenberg_marquardt: done -- %s (it %d, f calls %d, J calls %d, rejected %d of which Jacobian failures %d, geodesic used %d / skipped %d, resnorm %.6e)",
                          msg, iterations, ctr.f, ctr.jacobian, rejections, jac_failures, geo_used, geo_skipped, resnorm))
     end
-    converged = status === :g_tol || status === :x_tol || status === :f_tol
+    converged = status in (:g_tol, :x_tol, :f_tol)
     return LMResult{T}(x, resnorm, r, J, converged, status, msg, iterations, rejections, ctr.f,
                        ctr.jacobian, jac_failures, geo_used, geo_skipped, λ, norm(g, Inf))
 end

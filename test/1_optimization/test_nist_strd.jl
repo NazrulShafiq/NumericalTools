@@ -1,7 +1,7 @@
 using NumericalTools
 using Test
 
-include("nist_strd.jl")
+isdefined(@__MODULE__, :read_nist) || include("nist_strd.jl")
 
 # All 27 NIST StRD nonlinear regression problems, both starting values, in three configurations.
 #

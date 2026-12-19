@@ -4,6 +4,26 @@ using Test
 
 const NT = NumericalTools
 
+isdefined(@__MODULE__, :read_nist) || include("nist_strd.jl")
+
+# MINPACK's scale-free stationarity measure, maxⱼ |Jⱼᵀr| / (‖Jⱼ‖‖r‖) (0 at a zero residual): about
+# 1e-8 or less at a genuine minimum, O(1) far from one.
+function gradient_cosine(res)
+    res.resnorm < 1e-20 && return 0.0
+    J, r = res.jacobian, res.residual
+    return maximum(abs(dot(view(J, :, j), r)) / max(norm(view(J, :, j)) * norm(r), floatmin()) for j in axes(J, 2))
+end
+
+# MGH 18, Biggs EXP6 (m = 13), checked against NLSProblems.jl's mgh18 to rounding
+function biggs!(r, x)
+    for i in 1:13
+        t = 0.1i
+        y = exp(-t) - 5exp(-10t) + 3exp(-4t)
+        r[i] = x[3] * exp(-t * x[1]) - x[4] * exp(-t * x[2]) + x[6] * exp(-t * x[5]) - y
+    end
+    return r
+end
+
 # Rosenbrock as least squares: r = (10(x₂ − x₁²), 1 − x₁), zero residual at (1, 1).
 rosen!(r, x) = (r[1] = 10 * (x[2] - x[1]^2); r[2] = 1 - x[1]; r)
 rosen(x) = [10 * (x[2] - x[1]^2), 1 - x[1]]
@@ -140,13 +160,62 @@ const ROSEN_X0 = [-1.2, 1.0]
         @test res.converged
     end
 
-    @testset "a damping-limited step is not convergence" begin
-        # After the first step fixes x₁, D = I with λ ≈ 1e-3·1e18 damps x₂ by ~1e15: its steps are
-        # below x_tol while x₂ ≈ 0. The pre-fix stopping rule declared :x_tol there.
+    @testset "a damping-limited crawl recovers" begin
+        # After the first step fixes x₁, D = I with λ ≈ 1e-3·1e18 damps x₂ by ~1e15; the run must
+        # keep going while λ shrinks, not stop as converged or stalled with x₂ ≈ 0.
         f!(r, x) = (r[1] = 1e9 * (x[1] - 1); r[2] = x[2] - 1; r)
         res = levenberg_marquardt(f!, [0.0, 0.0], 2)
         @test res.converged
         @test res.minimizer ≈ [1.0, 1.0] atol = 1e-12
+    end
+
+    @testset "stopping rules: converged means stationary" begin
+        # Each case failed under the rc_lm-style tests (relative step against ‖x‖, realized change of
+        # ‖r‖², a damping-limited gate) that the Gauss–Newton tests replaced.
+        powell!(r, x) = (r[1] = 1e4 * x[1] * x[2] - 1; r[2] = exp(-x[1]) + exp(-x[2]) - 1.0001; r)
+        res = levenberg_marquardt(powell!, [0.0, 10.0], 2)          # MGH 3 from 10·x₀
+        @test !res.converged || res.resnorm < 1e-20                  # was :x_tol at resnorm 4e-9
+        @test gradient_cosine(res) > 1e-6 || res.resnorm < 1e-20
+
+        # MGH 18 (Biggs EXP6) from 100·x₀ crawls along a flat valley at ‖r‖² = 0.306, although the
+        # global minimum 0 is reachable (LsqFit and NonlinearSolve get there): stop early, unconverged
+        res = levenberg_marquardt(biggs!, 100 .* [1.0, 2, 1, 1, 1, 1], 13)
+        @test res.status === :stalled
+        @test res.f_calls + res.jacobian_calls < 300                 # was 1,456 (max_iter)
+
+        # rank-deficient linear problem (MGH 33 type): ‖r‖² converges although x is not unique
+        lin1!(r, x) = (s = sum(j * x[j] for j in 1:4); for i in 1:10; r[i] = i * s - 1; end; r)
+        res = levenberg_marquardt(lin1!, ones(4), 10)
+        @test res.converged
+        @test res.iterations < 20
+        @test res.resnorm ≈ 10 * 9 / (2 * 21) rtol = 1e-10           # m(m−1)/(2(2m+1))
+
+        # hard NIST starts, among them Meyer's saturated exponentials (MGH10), with and without
+        # uphill steps: they converge, and convergence is claimed only at a stationary point
+        for (name, start) in (("MGH10", 1), ("MGH09", 1), ("Eckerle4", 1), ("BoxBOD", 1), ("Bennett5", 1)),
+            kw in ((;), (; uphill = 1))
+            p = read_nist(name)
+            res = levenberg_marquardt(nist_residual!(p), start == 1 ? p.start1 : p.start2, length(p.response);
+                                      max_iter = 10_000, kw...)
+            @test res.converged
+            @test gradient_cosine(res) <= 1e-6
+        end
+        # MGH 10 from a start where the old x_tol fired at iteration 4 with ‖r‖² = 1e21 still falling.
+        # The run ends at a degenerate point (x₁ ≈ 1e-23 switches the model off, so the x₂ and x₃
+        # columns of J are numerically zero); "converged" must mean no step improves on it.
+        p = read_nist("MGH10")
+        f! = nist_residual!(p)
+        res = levenberg_marquardt(f!, [-0.008735429633623157, 6331.163858852705, 50.264783155697586], 16)
+        more = levenberg_marquardt(f!, res.minimizer, 16; f_tol = 0.0, x_tol = 0.0, g_tol = 0.0, max_iter = 200)
+        @test !res.converged || more.resnorm >= res.resnorm * (1 - 1e-6)
+
+        # uphill steps that do not move x are not acceptances (NIST Lanczos2 from start 2 ran to
+        # max_iter with λ = 6e135 at the certified minimum)
+        p = read_nist("Lanczos2")
+        res = levenberg_marquardt(nist_residual!(p), p.start2, length(p.response); uphill = 1)
+        @test res.converged
+        @test res.iterations < 100
+        @test lre(res.resnorm, p.certified_rss) >= 6
     end
 
     @testset "scaling :max_jacobian, uphill steps, scale-consistent λ₀" begin
