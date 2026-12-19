@@ -218,6 +218,13 @@ const ROSEN_X0 = [-1.2, 1.0]
         @test res.status === :stalled
         @test res.f_calls + res.jacobian_calls < 300                 # was 1,456 (max_iter)
 
+        # MGH 2 (Freudenstein–Roth) from x₀ converges to its local minimum 48.98, where J has rank 1:
+        # the Gauss–Newton step is meaningless there, and the crawl rule used to call it :stalled
+        fr!(r, x) = (r[1] = -13 + x[1] + ((5 - x[2]) * x[2] - 2) * x[2]; r[2] = -29 + x[1] + ((x[2] + 1) * x[2] - 14) * x[2]; r)
+        res = levenberg_marquardt(fr!, [0.5, -2.0], 2)
+        @test res.converged
+        @test res.resnorm ≈ 48.98425367924 rtol = 1e-10
+
         # rank-deficient linear problem (MGH 33 type): ‖r‖² converges although x is not unique
         lin1!(r, x) = (s = sum(j * x[j] for j in 1:4); for i in 1:10; r[i] = i * s - 1; end; r)
         res = levenberg_marquardt(lin1!, ones(4), 10)

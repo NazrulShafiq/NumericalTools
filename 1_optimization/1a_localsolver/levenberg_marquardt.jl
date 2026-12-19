@@ -458,10 +458,25 @@ function _gauss_newton_tests!(h, Ah, M, A, g, x)
     return max(pred, zero(T)), _relstep(h, x)
 end
 
+# MINPACK's scale-free stationarity measure, squared: maxⱼ (Jⱼᵀr)² / (‖Jⱼ‖² ‖r‖²), the relative
+# reduction of ‖r‖² available along any single parameter. Unlike the Gauss–Newton prediction it is
+# not inflated by numerically null directions of J, so it recognizes degenerate minima (MGH
+# Freudenstein–Roth's local minimum, where J has rank 1).
+function _max_column_cos2(A, g, resnorm)
+    T = eltype(g)
+    resnorm > 0 || return zero(T)
+    c = zero(T)
+    @inbounds for j in eachindex(g)
+        a = A[j, j]
+        a > 0 && (c = max(c, g[j]^2 / (a * resnorm)))
+    end
+    return c
+end
+
 # No progress is left (a stall). Converged only at the rounding limit: h predicts less than √f_tol
-# relative, or is below √x_tol; otherwise :stalled.
-function _stall_status(pred_gn, relx_gn, resnorm, o)
-    pred_gn <= sqrt(o.f_tol) * resnorm / 2 && return :f_tol, _LM_MESSAGES.f_tol_floor
+# relative, no parameter promises more than f_tol, or h is below √x_tol; otherwise :stalled.
+function _stall_status(pred_gn, relx_gn, cos2, resnorm, o)
+    (pred_gn <= sqrt(o.f_tol) * resnorm / 2 || cos2 <= o.f_tol) && return :f_tol, _LM_MESSAGES.f_tol_floor
     relx_gn <= sqrt(o.x_tol) && return :x_tol, _LM_MESSAGES.x_tol_floor
     return :stalled, _LM_MESSAGES.stalled
 end
@@ -587,19 +602,21 @@ stagnation: the last accepted step changed ``‖r‖²`` by at most `f_tol·‖r
 the start of every iteration.
 - `g_tol = 1e-14`: stop when ``‖Jᵀr‖∞ ≤`` `g_tol`.
 - `f_tol = 1e-14`: relative function convergence. On stagnation, stop when the reduction of
-  ``‖r‖²`` that h predicts is at most `f_tol·‖r‖²`.
+  ``‖r‖²`` that h predicts is at most `f_tol·‖r‖²`, or when no single parameter promises more:
+  `maxⱼ (Jⱼᵀr)²/(‖Jⱼ‖²‖r‖²) ≤ f_tol` (MINPACK's column cosine, squared). The second test is what
+  recognizes degenerate minima, where J is near rank deficient and h is meaningless.
 - `x_tol = 1e-14`: X-convergence. On stagnation, stop when every component of h is at most
   `x_tol` relative to its parameter: `|hᵢ| ≤ x_tol·(|xᵢ| + |xᵢ + hᵢ| + eps·‖x‖∞)`.
 - `stall_steps = 10`: the solve stops as `:stalled` when, over this many accepted steps,
-  ``‖r‖²`` moved by less than `√f_tol` (relative) while h still predicts a relative reduction
-  above `√f_tol`, and λ did not shrink by more than `3^(stall_steps/2)`. The run is crawling along
-  a flat or narrow valley; it is neither a slow but genuine convergence nor a damping-limited run
-  that is recovering as λ falls.
+  ``‖r‖²`` moved by less than `√f_tol` (relative), h still predicts a relative reduction above
+  `√f_tol`, λ did not shrink by more than `3^(stall_steps/2)`, and ``‖Jᵀr‖∞`` did not fall by more
+  than 10×. The run is crawling along a flat or narrow valley. It is neither a slow but genuine
+  convergence (the gradient keeps falling) nor a damping-limited run that is recovering as λ falls.
 - `max_iter = 400`: accepted steps.
 - `max_evals = 100_000`: bound on `f_calls + jacobian_calls`.
 - After a rejection, if even the damped step is below `x_tol` componentwise, no progress is left.
   That counts as converged only at the rounding limit:
-  - `:f_tol` if h predicts a relative reduction below `√f_tol`;
+  - `:f_tol` if h predicts a relative reduction below `√f_tol`, or the column-cosine test passes;
   - `:x_tol` if h is below `√x_tol`;
   - otherwise `:stalled`, which is not convergence.
 
@@ -753,7 +770,7 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
     uphill_on = o.uphill > 0
     stagnant = false                          # the last accepted step left ‖r‖² unchanged to f_tol
     K = o.stall_steps                         # stall window: ‖r‖² and λ after the last K+1 accepted steps
-    fwin = fill(T(NaN), K + 1);  λwin = fill(T(NaN), K + 1)
+    fwin = fill(T(NaN), K + 1);  λwin = fill(T(NaN), K + 1);  gwin = fill(T(NaN), K + 1)
     xt  = similar(x)
     track_best = o.uphill > 0                 # uphill steps: return the best point, not the last
     xbest = track_best ? similar(x) : T[];  rbest = track_best ? similar(r) : T[]
@@ -779,7 +796,7 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
     mul!(g, transpose(J), r)
     _scaling!(D, Dhist, o.scaling, o.scaling_floor, A)
     λ = isnan(o.lambda0) ? o.lambda0_rel * _max_positive_ratio(A, D) : o.lambda0
-    fwin[1] = resnorm;  λwin[1] = λ           # "step 0"
+    fwin[1] = resnorm;  λwin[1] = λ;  gwin[1] = norm(g, Inf)   # "step 0"
     fbest = resnorm
     if track_best
         copyto!(xbest, x); copyto!(rbest, r); copyto!(Jbest, J)
@@ -804,8 +821,9 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
         # curvature (large residuals on saturated exponentials, NIST MGH10) the model can call a
         # point stationary while LM is still making progress.
         pred_gn, relx_gn = _gauss_newton_tests!(hgn, Ahgn, M, A, g, x)
+        cos2 = _max_column_cos2(A, g, resnorm)
         if stagnant
-            if pred_gn <= o.f_tol * resnorm / 2   # pred_gn is for ½‖r‖²
+            if pred_gn <= o.f_tol * resnorm / 2 || cos2 <= o.f_tol    # pred_gn is for ½‖r‖²
                 status = :f_tol; msg = _LM_MESSAGES.f_tol; break
             end
             if relx_gn <= o.x_tol
@@ -821,7 +839,8 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
         # is left to the tests above.
         if iterations >= K && pred_gn > sqrt(o.f_tol) * resnorm / 2
             kold = mod1(iterations - K + 1, K + 1)
-            if abs(fwin[kold] - resnorm) <= sqrt(o.f_tol) * resnorm && λ >= λwin[kold] / T(3)^(K / 2)
+            if abs(fwin[kold] - resnorm) <= sqrt(o.f_tol) * resnorm && λ >= λwin[kold] / T(3)^(K / 2) &&
+               norm(g, Inf) >= gwin[kold] / 10   # a falling gradient is convergence, however slow
                 status = :stalled; msg = _LM_MESSAGES.stalled; break
             end
         end
@@ -851,7 +870,7 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
             # a step was rejected and even the damped step is now negligible: no progress is left,
             # and since the Gauss–Newton tests above did not pass this is not convergence
             if nrej > 0 && _relstep(d, x) <= o.x_tol
-                status, msg = _stall_status(pred_gn, relx_gn, resnorm, o); break
+                status, msg = _stall_status(pred_gn, relx_gn, cos2, resnorm, o); break
             end
 
             # predicted reduction of ½‖r‖² by the FIRST-ORDER step d: positive by construction
@@ -942,7 +961,7 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
             λ = max(λ / 10, eps(T))
         end
         prev_success = nrej == 0
-        kw = mod1(iterations + 1, K + 1);  fwin[kw] = resnorm;  λwin[kw] = λ
+        kw = mod1(iterations + 1, K + 1);  fwin[kw] = resnorm;  λwin[kw] = λ;  gwin[kw] = norm(g, Inf)
         geo_state == 1 && (geo_used += 1)
         geo_wait > 0 && (geo_wait -= 1)
 
@@ -972,7 +991,7 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
         pred_gn, relx_gn = _gauss_newton_tests!(hgn, Ahgn, M, A, g, x)
         if norm(g, Inf) <= o.g_tol
             status = :g_tol; msg = _LM_MESSAGES.g_tol
-        elseif pred_gn <= o.f_tol * resnorm / 2
+        elseif pred_gn <= o.f_tol * resnorm / 2 || _max_column_cos2(A, g, resnorm) <= o.f_tol
             status = :f_tol; msg = _LM_MESSAGES.f_tol
         elseif relx_gn <= o.x_tol
             status = :x_tol; msg = _LM_MESSAGES.x_tol
