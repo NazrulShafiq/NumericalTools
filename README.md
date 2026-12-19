@@ -11,6 +11,7 @@ A Julia package of numerical methods for empirical IO estimation.
 | `src/NumericalTools.jl` | module entry point: includes one entry file per category |
 | `0_seeding/` … `4_differentiation/` | source, by category; each has an entry file (e.g. `1_optimization/optimization.jl`) |
 | `1_optimization/1a_localsolver/levenberg_marquardt.jl` | local solver: LM with Nielsen damping and geodesic acceleration (port of Weatherization's `rc_lm.m`) |
+| `1_optimization/1b_globalsolver/tiktak.jl` | global solver: TikTak multistart (port of the authors' Fortran code), works with any local solver |
 | `test/` | `runtests.jl`, plus tests mirroring the category folders; NIST StRD data in `test/data/nist_strd/` |
 
 ### Setup and tests
@@ -36,6 +37,20 @@ res.minimizer, res.resnorm, res.converged
 
 For GMM, pass `r(θ) = U * gbar(θ)` with `U = cholesky(Symmetric(W)).U`, so that ‖r‖² = ḡᵀWḡ.
 All options are documented in the docstring (`?levenberg_marquardt`).
+
+### TikTak (global search around any local solver)
+
+```julia
+# Sobol pre-test on the box, then n_local local searches, each blended toward the best minimum so far
+res = tiktak(sumsq_objective(f!, m), x0 -> levenberg_marquardt(f!, x0, m), lower, upper;
+             n_sobol = 500, n_local = 50)
+res.minimizer, res.minimum, res.searches   # every local search, with start, minimizer and value
+```
+
+The local solver can be any function `x0 -> result`, where `result` is the minimizer itself, a tuple
+starting with it, or a value with a `minimizer` field. All inputs (Sobol points, legitimacy
+threshold, K*, the blending schedule, best/lottery selection, polish, threads) are keywords: see
+`?tiktak`.
 
 ## External links
 

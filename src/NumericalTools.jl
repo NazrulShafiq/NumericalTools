@@ -11,9 +11,13 @@ module NumericalTools
 
 using LinearAlgebra
 using Printf: @sprintf
+using Random: AbstractRNG, Xoshiro
+import Random
+using Sobol: SobolSeq, next!
 import ForwardDiff
 
 export levenberg_marquardt, LMResult
+export tiktak, TikTakResult, TikTakSearch, sumsq_objective
 
 const _ROOT = dirname(@__DIR__)
 
