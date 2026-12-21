@@ -9,10 +9,11 @@
 #      n_legitimate of them have a legitimate value (finite and ≤ max_objective), or n_sobol have
 #      been tried. An objective that is undefined somewhere (NaN, Inf, a DomainError) just makes
 #      those points illegitimate.
-#   2. Starts. x0 if given, then the legitimate Sobol points from best to worst: n_local in all.
-#   3. Local stage, k = 1 … n_local. Start k is blended toward the best local minimum so far,
-#      x_start = θₖ·x_best + (1 − θₖ)·sₖ with θₖ = min(max(theta_min, (k/n_local)^theta_power), theta_max)
-#      (Fortran: 0.10, 1/2, 0.95), and the local solver runs from x_start. Before any local minimum
+#   2. Starts. The n_local best legitimate Sobol points, best first. x0, if given, goes before them
+#      as one extra start (Fortran: p_maxpoints = maxpoints + 1).
+#   3. Local stage, k = 1 … K, with K = n_local, or n_local + 1 with x0. Start k is blended toward
+#      the best local minimum so far, x_start = θₖ·x_best + (1 − θₖ)·sₖ with
+#      θₖ = min(max(theta_min, (k/K)^theta_power), theta_max) (Fortran: 0.10, 1/2, 0.95), and the local solver runs from x_start. Before any local minimum
 #      exists the start is sₖ itself. With selection = :lottery, x_best is instead one of the best
 #      lottery_points minima, drawn with probability ∝ 1/rank (Fortran's selectType = 1).
 #   4. Polish (Fortran's lastSearch): one more local search from the best minimum.
@@ -135,13 +136,15 @@ Pre-test
   where the objective is NaN, infinite or raises a `DomainError` never are.
 
 Local stage
-- `n_local = min(200, n_sobol)`: the number of local searches (K*). The starts are `x0`, if given,
-  then the legitimate Sobol points from best to worst; there are fewer searches if there are fewer
-  starts.
-- `x0 = nothing`: an initial guess. If given, it is the first start.
+- `n_local = min(200, n_sobol)`: the number of local searches from Sobol points (K*), taken from
+  best to worst. There are fewer if fewer points are legitimate.
+- `x0 = nothing`: an initial guess. If given, it is the first start, as one search on top of
+  `n_local`. It counts in the blending schedule, as in the Fortran code: it is k = 1, and the best
+  Sobol point is k = 2.
 - `theta_min = 0.10`, `theta_max = 0.95`, `theta_power = 0.5`: the blending weight
-  `θₖ = min(max(theta_min, (k/n_local)^theta_power), theta_max)`.
-- `theta = nothing`: or any function `(k, n_local) -> θ` instead.
+  `θₖ = min(max(theta_min, (k/K)^theta_power), theta_max)`, where `K` is the number of searches
+  before the polish (`n_local`, plus one with `x0`).
+- `theta = nothing`: or any function `(k, K) -> θ` instead.
 - `selection = :best`: blend toward the best minimum so far. `:lottery` instead blends toward one
   of the best `lottery_points` minima, drawn with probability ∝ 1/rank.
 - `lottery_points = n_local`.
@@ -210,7 +213,7 @@ function tiktak(objective, local_solver, lower::AbstractVector{<:Real}, upper::A
     x0 === nothing || pushfirst!(starts, Vector{T}(x0))
     isempty(starts) && throw(ArgumentError("no Sobol point gave a legitimate objective value " *
                                            "(finite and ≤ max_objective); widen the box, raise max_objective or pass x0"))
-    K = min(n_local, length(starts))
+    K = min(n_local + (x0 !== nothing), length(starts))      # x0 is a search on top of n_local
 
     # ---- 3. local stage ----
     lk = ReentrantLock()

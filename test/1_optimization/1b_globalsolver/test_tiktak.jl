@@ -60,15 +60,16 @@ end
     end
 
     @testset "starts and blending follow the Fortran reference" begin
-        K = 12
-        res = fr_tiktak(n_sobol = 50, n_local = K, x0 = [0.5, -2.0], polish = false)
+        # x0 is one search on top of n_local (Fortran: p_maxpoints = maxpoints + 1), and counts in k/K
+        K = 13
+        res = fr_tiktak(n_sobol = 50, n_local = 12, x0 = [0.5, -2.0], polish = false)
         S = sort(res.searches; by = s -> s.k)
         @test [s.k for s in S] == 1:K && length(res.searches) == K            # no polish search
         @test S[1].candidate == [0.5, -2.0] && S[1].start == [0.5, -2.0]     # x0 first, unblended
         @test S[1].theta == 0
         # the other candidates are legitimate Sobol points, best first
         v = [res.sobol_values[findfirst(==(s.candidate), res.sobol_points)] for s in S[2:end]]
-        @test issorted(v)
+        @test v == sort(res.sobol_values)[1:12]
         # θₖ = min(max(0.10, √(k/K)), 0.95), and start = θ·(best so far) + (1 − θ)·candidate
         for s in S[2:end]
             θ = min(max(0.10, sqrt(s.k / K)), 0.95)
