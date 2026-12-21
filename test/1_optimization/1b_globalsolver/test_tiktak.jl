@@ -115,6 +115,18 @@ end
         @test count(s -> s.k > 0, res.searches) == 20
         @test sort([s.k for s in res.searches if s.k > 0]) == 1:20
         @test res.minimum < 1e-20
+        # Workers finishing out of order must each record their own search (threads_tiktak.jl). The
+        # workers shared one variable for their result once, which dropped a search and duplicated
+        # another. On one thread they cannot interleave, so the check then runs in a 4-thread child.
+        if Threads.nthreads() >= 2
+            include(joinpath(@__DIR__, "threads_tiktak.jl"))
+            @test tiktak_workers_agree()
+        else
+            script = joinpath(@__DIR__, "threads_tiktak.jl")
+            code = "include($(repr(script))); exit(tiktak_workers_agree() ? 0 : 1)"
+            cmd = `$(Base.julia_cmd()) --threads=4 --startup-file=no --project=$(Base.active_project()) -e $code`
+            @test success(pipeline(cmd; stdout, stderr))
+        end
     end
 
     @testset "argument checks and display" begin

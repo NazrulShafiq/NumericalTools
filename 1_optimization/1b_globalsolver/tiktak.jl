@@ -217,7 +217,11 @@ function tiktak(objective, local_solver, lower::AbstractVector{<:Real}, upper::A
     done = TikTakSearch{T}[]                  # completed searches, in completion order
     next_k = Threads.Atomic{Int}(1)
 
+    # The closures below run concurrently on threads. Every variable they assign is declared local:
+    # a name also assigned in tiktak's own body would otherwise be one variable shared by all workers
+    # (the polish step's search was once called `s`, so workers overwrote each other's results).
     function base_point()                    # under lk; nothing until a minimum exists
+        local ok, ranked, L, w, u, i
         ok = filter(s -> isfinite(s.value), done)
         isempty(ok) && return nothing
         if selection === :best
@@ -232,6 +236,7 @@ function tiktak(objective, local_solver, lower::AbstractVector{<:Real}, upper::A
     end
 
     function run_search(k, cand, θ, xs)
+        local res, xm, v, conv
         res = try
             local_solver(copy(xs))
         catch err
@@ -245,6 +250,7 @@ function tiktak(objective, local_solver, lower::AbstractVector{<:Real}, upper::A
     end
 
     function worker()
+        local k, cand, θ, xs, s
         while true
             k = Threads.atomic_add!(next_k, 1)
             k > K && return
@@ -276,9 +282,9 @@ function tiktak(objective, local_solver, lower::AbstractVector{<:Real}, upper::A
     # ---- 4. polish ----
     ib = argmin([s.value for s in done])
     if polish && isfinite(done[ib].value)
-        s = run_search(0, done[ib].minimizer, one(T), copy(done[ib].minimizer))
-        push!(done, s)
-        verbose && println(@sprintf("tiktak: polish        value %.8e  converged %s", s.value, s.converged))
+        sp = run_search(0, done[ib].minimizer, one(T), copy(done[ib].minimizer))
+        push!(done, sp)
+        verbose && println(@sprintf("tiktak: polish        value %.8e  converged %s", sp.value, sp.converged))
     end
     calls += length(done)
     ib = argmin([s.value for s in done])
