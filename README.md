@@ -12,6 +12,7 @@ A Julia package of numerical methods for empirical IO estimation.
 | `0_seeding/` … `4_differentiation/` | source, by category; each has an entry file (e.g. `1_optimization/optimization.jl`) |
 | `1_optimization/1a_localsolver/levenberg_marquardt.jl` | local solver: LM with Nielsen damping and geodesic acceleration (port of Weatherization's `rc_lm.m`) |
 | `1_optimization/1b_globalsolver/tiktak.jl` | global solver: TikTak multistart (port of the authors' Fortran code), works with any local solver |
+| `2_integration/quadrature.jl` | quadrature on a finite interval: Gauss–Legendre/Lobatto/Radau, Chebyshev (Fejér, Clenshaw–Curtis), Newton–Cotes and custom nodes (rules in `gauss/` and `interpolatory/`) |
 | `test/` | `runtests.jl`, plus tests mirroring the category folders; NIST StRD data in `test/data/nist_strd/` |
 
 ### Setup and tests
@@ -51,6 +52,22 @@ The local solver can be any function `x0 -> result`, where `result` is the minim
 starting with it, or a value with a `minimizer` field. All inputs (Sobol points, legitimacy
 threshold, K*, the blending schedule, best/lottery selection, polish, threads) are keywords: see
 `?tiktak`.
+
+### Quadrature (Gauss–Legendre and other node distributions)
+
+```julia
+q = gauss_legendre(20; interval = (0, 1))                           # nodes q.nodes, weights q.weights
+q = quadrature_rule(33; nodes = :chebyshev_extrema, interval = (a, b))  # Clenshaw–Curtis
+integrate(f, q)                                                     # Σ wᵢ f(xᵢ); f may return an array
+integrate(f, a, b, 20; nodes = :lobatto)                            # build the rule and apply it
+quadrature_rule(x; interval = (a, b))                               # weights for your own nodes x
+```
+
+`nodes` is `:legendre` (default), `:lobatto`, `:radau`, `:chebyshev`, `:chebyshev_extrema`,
+`:chebyshev2`, `:uniform` or `:uniform_open`. On [-1, 1] nodes and weights are correctly rounded in
+Float16, Float32, Float64 and BigFloat; mapped to (a, b) they are within a rounding or two (see
+`?quadrature_rule`, Accuracy). Building a rule costs O(n²), so build it once outside the estimation
+loop.
 
 ## External links
 

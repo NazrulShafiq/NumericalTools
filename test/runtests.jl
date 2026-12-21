@@ -6,4 +6,7 @@ using Test
         include(joinpath("1_optimization", "1a_localsolver", "test_nist_strd.jl"))
         include(joinpath("1_optimization", "1b_globalsolver", "test_tiktak.jl"))
     end
+    @testset "2_integration" begin
+        include(joinpath("2_integration", "test_quadrature.jl"))
+    end
 end
