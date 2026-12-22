@@ -68,7 +68,7 @@ Returned by [`levenberg_marquardt`](@ref).
 | `status`, `message` | why the solve stopped (see [`levenberg_marquardt`](@ref)) |
 | `iterations` | accepted steps |
 | `rejections` | rejected trials, in total |
-| `f_calls` | calls of the residual function: start, trials, geodesic probes, finite-difference columns |
+| `f_calls` | calls of the residual function: start, trials, geodesic probes, finite-difference columns, the final Jacobian check |
 | `jacobian_calls` | Jacobian evaluations: the start point, then one per trial that lowered `resnorm` |
 | `jacobian_failures` | trials rejected because the Jacobian there was non-finite or all zero |
 | `geodesic_used` | accepted steps that carried the geodesic correction |
@@ -153,7 +153,8 @@ const _LM_MESSAGES = (
     max_evals  = "max_evals function evaluations reached",
     max_reject = "max_reject consecutive rejections",
     callback   = "stopped by callback",
-    bad_start  = "start point has a non-finite residual or a non-finite / all-zero Jacobian",
+    bad_start  = "start point has a non-finite residual or a non-finite / all-zero Jacobian (if r is a step function, e.g. simulated 0/1 choices, use finite differences with a wide fd_step)",
+    noisy_jacobian = "NOT converged: a convergence test passed, but finite differences with steps fd_step and 2·fd_step disagree, so the Jacobian is mostly noise (fresh simulation draws, a loose inner loop, jumps in r); hold the draws fixed, tighten the inner loop or widen fd_step",
 )
 
 # ---------------------------------------------------------------------------------------------
@@ -193,13 +194,15 @@ end
 
 struct FiniteDiffJacobian{T}
     central::Bool
+    h0::T                   # step for parameter j is h0 · max(|x_j|, 1)
     xh::Vector{T}
     rp::Vector{T}
     rm::Vector{T}
 end
 
-FiniteDiffJacobian(central::Bool, x::Vector{T}, m::Int) where {T} =
-    FiniteDiffJacobian{T}(central, similar(x), Vector{T}(undef, m), Vector{T}(undef, m))
+FiniteDiffJacobian(central::Bool, x::Vector{T}, m::Int,
+                   h0::Real = central ? cbrt(eps(T)) : sqrt(eps(T))) where {T} =
+    FiniteDiffJacobian{T}(central, T(h0), similar(x), Vector{T}(undef, m), Vector{T}(undef, m))
 
 struct UserJacobian{F}
     j!::F
@@ -227,34 +230,59 @@ function _jacobian!(J, jac::UserJacobian, f!, x, r, ctr)
     return true
 end
 
-function _jacobian!(J, jac::FiniteDiffJacobian{T}, f!, x, r, ctr) where {T}
+function _jacobian!(J, jac::FiniteDiffJacobian, f!, x, r, ctr)
     ctr.jacobian += 1
+    copyto!(jac.xh, x)
+    for j in eachindex(x)
+        _fd_column!(view(J, :, j), jac, f!, j, jac.h0, r, ctr)
+    end
+    return true
+end
+
+# col ← ∂r/∂x_j by differences with relative step h0. Expects jac.xh == x and leaves it so.
+function _fd_column!(col, jac::FiniteDiffJacobian{T}, f!, j, h0, r, ctr) where {T}
     xh = jac.xh
-    copyto!(xh, x)
-    h0 = jac.central ? cbrt(eps(T)) : sqrt(eps(T))
-    @inbounds for j in eachindex(x)
-        xj = x[j]
-        h  = h0 * max(abs(xj), one(T))
-        xp = xj + h
-        xh[j] = xp
-        _residual!(f!, jac.rp, xh)
+    xj = xh[j]
+    h  = h0 * max(abs(xj), one(T))
+    xp = xj + h
+    xh[j] = xp
+    _residual!(f!, jac.rp, xh)
+    ctr.f += 1
+    if jac.central
+        xm = xj - h
+        xh[j] = xm
+        _residual!(f!, jac.rm, xh)
         ctr.f += 1
-        if jac.central
-            xm = xj - h
-            xh[j] = xm
-            _residual!(f!, jac.rm, xh)
-            ctr.f += 1
-            denom = xp - xm                    # the step actually represented in floating point
-            for i in axes(J, 1)
-                J[i, j] = (jac.rp[i] - jac.rm[i]) / denom
-            end
-        else
-            denom = xp - xj
-            for i in axes(J, 1)
-                J[i, j] = (jac.rp[i] - r[i]) / denom
-            end
-        end
-        xh[j] = xj
+        denom = xp - xm                        # the step actually represented in floating point
+        @. col = (jac.rp - jac.rm) / denom
+    else
+        denom = xp - xj
+        @. col = (jac.rp - r) / denom
+    end
+    xh[j] = xj
+    return col
+end
+
+# Can the Jacobian behind a claimed convergence be trusted? Noise in r (fresh simulation draws, a
+# loose inner loop) or jumps (simulated 0/1 choices) enter a finite-difference J divided by the step,
+# so J is far too large, and the Gauss–Newton step h ≈ r/J that x_tol judges far too small. Columns
+# taken with steps h0 and 2h0 differ by about the error of the first, whether that error is noise or
+# truncation; J is not trusted if the difference exceeds a third of any column. Differences at
+# rounding level relative to the largest column (in steps' units) are ignored, so that a parameter
+# with no effect does not count. Costs one more finite-difference Jacobian, once per solve.
+_jacobian_resolved(jac, f!, x, r, J, ctr) = true
+
+function _jacobian_resolved(jac::FiniteDiffJacobian{T}, f!, x, r, J, ctr) where {T}
+    copyto!(jac.xh, x)
+    col = similar(r)
+    scale(j) = max(abs(x[j]), one(T))
+    largest = maximum(j -> norm(view(J, :, j)) * scale(j), eachindex(x))
+    for j in eachindex(x)
+        Jj = view(J, :, j)
+        _fd_column!(col, jac, f!, j, 2 * jac.h0, r, ctr)
+        @. col -= Jj
+        err = norm(col)                        # not finite: 2h0 left the domain, which says nothing
+        isfinite(err) && err > norm(Jj) / 3 && err * scale(j) > cbrt(eps(T)) * largest && return false
     end
     return true
 end
@@ -563,6 +591,15 @@ Derivatives
   right after the residual at the same `x` (the start point, then each trial that lowered
   ``‖r‖²``), so state computed in `f!` can be cached and reused there, e.g. the mean utilities δ
   of a BLP contraction.
+- `fd_step = nothing`: the step of `:forward` and `:central`, relative to each parameter:
+  `fd_step · max(|xⱼ|, 1)`. `nothing` means `√eps` ≈ 1.5e-8 (`:forward`) or `∛eps` ≈ 6e-6
+  (`:central`), right for residuals accurate to rounding. If r carries noise or jumps of size ε
+  (simulation, an inner loop solved to ε), the Jacobian's error is about `ε / fd_step`, so use a much
+  wider step, e.g. `:central` with `0.1` to `0.3` for simulated 0/1 choices with a few hundred draws.
+  A parameter that only moves such choices has a zero column at the default step, and is never
+  updated. `:forward` is worse on such residuals, above all if the draws change from call to call: it
+  reuses the residual of the accepted point, which was accepted partly because its draw was lucky,
+  and that biases every column.
 - `geodesic = true`: turn the geodesic acceleration on or off.
 - `avv = :finite`: how to get ``r''(x)[v,v]``. `:finite` uses one residual call at `x + geo_h·v`,
   like rc_lm. `:forwarddiff` gives it exactly from one call on nested dual numbers. Or pass a
@@ -639,6 +676,10 @@ Stopping). The others are not converged:
 - `:stalled` [no equivalent]: no progress is being made, although the model says some is
   possible. Typical causes are a narrow or flat valley, weakly identified parameters, an
   inaccurate Jacobian, or a noisy residual.
+- `:noisy_jacobian` [no equivalent]: `:x_tol` or `:f_tol` passed, but the finite-difference Jacobian
+  it relied on is mostly noise: columns taken with steps `fd_step` and `2·fd_step` differ by more than
+  a third. Checked once, when convergence is claimed, for one more finite-difference Jacobian. Not
+  checked for `:forwarddiff` or a user Jacobian.
 - `:bad_start` [-5]: the residual at `x0` is non-finite, or the Jacobian there is non-finite or all
   zero.
 
@@ -647,6 +688,7 @@ that point is rejected. Any other exception propagates.
 """
 function levenberg_marquardt(f!, x0::AbstractVector, m::Integer;
                              jacobian = :forwarddiff,
+                             fd_step::Union{Nothing,Real} = nothing,
                              geodesic::Bool = true,
                              avv = :finite,
                              rule::Symbol = :nielsen,
@@ -681,6 +723,12 @@ function levenberg_marquardt(f!, x0::AbstractVector, m::Integer;
     (isfinite(lambda0_rel) && lambda0_rel > 0) ||
         throw(ArgumentError("lambda0_rel must be positive and finite, got $lambda0_rel"))
     nu0 > 1 || throw(ArgumentError("nu0 must be > 1, got $nu0"))
+    if fd_step !== nothing
+        (isfinite(fd_step) && fd_step > 0) ||
+            throw(ArgumentError("fd_step must be positive and finite (or nothing), got $fd_step"))
+        jacobian in (:forward, :central) ||
+            throw(ArgumentError("fd_step needs jacobian = :forward or :central"))
+    end
 
     T = float(eltype(x0))
     x = Vector{T}(x0)                          # always a copy: x0 is never written
@@ -689,7 +737,8 @@ function levenberg_marquardt(f!, x0::AbstractVector, m::Integer;
     jac = if jacobian === :forwarddiff
         ForwardDiffJacobian(f!, x, m)
     elseif jacobian === :forward || jacobian === :central
-        FiniteDiffJacobian(jacobian === :central, x, m)
+        fd_step === nothing ? FiniteDiffJacobian(jacobian === :central, x, m) :
+                              FiniteDiffJacobian(jacobian === :central, x, m, fd_step)
     elseif jacobian isa Symbol
         throw(ArgumentError("jacobian must be :forwarddiff, :forward, :central or a function, got :$jacobian"))
     else
@@ -1000,6 +1049,10 @@ function _lm_solve!(f!::F, jac::JF, av::AF, x::Vector{T}, m::Int, o::LMOptions{T
     break
   end
 
+    # Noise in a finite-difference J can fake these two tests. It cannot fake g_tol: it only makes Jᵀr larger.
+    if status in (:x_tol, :f_tol) && !_jacobian_resolved(jac, f!, x, r, J, ctr)
+        status = :noisy_jacobian; msg = _LM_MESSAGES.noisy_jacobian
+    end
     CB !== Nothing && callback(_cb_info(:done, iterations, x, resnorm, g, stepsize, λ, ρ, ctr, rejections))
     if o.show_trace
         println(@sprintf("levenberg_marquardt: done -- %s (it %d, f calls %d, J calls %d, rejected %d of which Jacobian failures %d, geodesic used %d / skipped %d, resnorm %.6e)",

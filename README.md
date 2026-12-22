@@ -37,6 +37,9 @@ res.minimizer, res.resnorm, res.converged
 ```
 
 For GMM, pass `r(θ) = U * gbar(θ)` with `U = cholesky(Symmetric(W)).U`, so that ‖r‖² = ḡᵀWḡ.
+If r is simulated (0/1 choices, few draws) or comes from a loosely solved inner loop, the default
+finite-difference step only sees noise: use `jacobian = :central, fd_step = 0.1` to `0.3`. A solve that
+"converges" on such a Jacobian returns `status = :noisy_jacobian` and `converged = false`.
 All options are documented in the docstring (`?levenberg_marquardt`).
 
 ### TikTak (global search around any local solver)

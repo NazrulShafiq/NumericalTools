@@ -260,6 +260,49 @@ const ROSEN_X0 = [-1.2, 1.0]
         @test lre(res.resnorm, p.certified_rss) >= 6
     end
 
+    @testset "noisy residuals: fd_step, and no convergence claimed on a noise Jacobian" begin
+        # exponential decay, 40 points, true x = (2, 0.7); the noise is redrawn at every call
+        t = range(0, 4; length = 40)
+        decay(x) = x[1] .* exp.(-x[2] .* t)
+        y = decay([2.0, 0.7])
+        x0 = [1.0, 0.2]
+        fresh(seed, σ) = (rng = NT.Random.Xoshiro(seed); x -> decay(x) .- y .+ σ .* randn(rng, 40))
+        for jacobian in (:forward, :central), seed in 1:20
+            # J is noise/1.5e-8 at the default step: the solve goes nowhere, and used to say :x_tol
+            res = levenberg_marquardt(fresh(seed, 1e-2), x0; jacobian)
+            @test !res.converged
+            @test res.status in (:noisy_jacobian, :stalled, :max_reject)
+            res = levenberg_marquardt(fresh(seed, 1e-2), x0; jacobian, fd_step = 0.1)
+            @test maximum(abs.(res.minimizer .- [2.0, 0.7])) < 0.1
+        end
+        @test any(levenberg_marquardt(fresh(s, 1e-2), x0; jacobian = :forward).status === :noisy_jacobian for s in 1:20)
+        # the same function without noise converges at every reasonable step, for one extra Jacobian
+        for (jacobian, per) in ((:forward, 1), (:central, 2)), fd_step in (nothing, 1e-6, 1e-4)
+            res = levenberg_marquardt(x -> decay(x) .- y .- 0.1 .* sin.(9 .* t), x0; jacobian, fd_step)
+            @test res.converged
+            r!, xm = (r, x) -> (r .= decay(x) .- y .- 0.1 .* sin.(9 .* t)), res.minimizer
+            r = r!(zeros(40), xm)
+            jac = NumericalTools.FiniteDiffJacobian(jacobian === :central, xm, 40)
+            ctr = NumericalTools._LMCounters(0, 0)
+            @test NumericalTools._jacobian_resolved(jac, r!, xm, r, res.jacobian, ctr)
+            @test ctr.f == 2per
+        end
+        # a step function: every column is zero at the default step; a wide one finds the answer
+        u = (1:2000) ./ 2001
+        share(x) = [count(<(1 / (1 + exp(-x[1] - x[2] * z))), u) / 2000 for z in -2:0.5:2]
+        target = share([0.5, 1.0])
+        @test levenberg_marquardt(x -> share(x) .- target, [0.0, 0.3]; jacobian = :forward).status === :bad_start
+        res = levenberg_marquardt(x -> share(x) .- target, [0.0, 0.3]; jacobian = :central, fd_step = 0.05)
+        @test maximum(abs.(res.minimizer .- [0.5, 1.0])) < 0.02
+        # a parameter with no effect has a zero column, which is not noise
+        res = levenberg_marquardt(x -> decay(x) .- y .- 0.1 .* sin.(9 .* t), [1.0, 0.2, 3.0]; jacobian = :forward)
+        @test res.converged && res.minimizer[3] == 3.0
+        # argument checks: fd_step would be ignored without finite differences
+        @test_throws ArgumentError levenberg_marquardt(decay, x0; fd_step = 0.1)
+        @test_throws ArgumentError levenberg_marquardt(decay, x0; jacobian = :forward, fd_step = 0.0)
+        @test_throws ArgumentError levenberg_marquardt(decay, x0; jacobian = :forward, fd_step = Inf)
+    end
+
     @testset "scaling :max_jacobian, uphill steps, scale-consistent λ₀" begin
         for kw in ((; scaling = :max_jacobian), (; uphill = 1), (; uphill = 2),
                    (; scaling = :max_jacobian, uphill = 1), (; geodesic = false, uphill = 1))
