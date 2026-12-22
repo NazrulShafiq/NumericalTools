@@ -13,6 +13,7 @@ A Julia package of numerical methods for empirical IO estimation.
 | `1_optimization/1a_localsolver/levenberg_marquardt.jl` | local solver: LM with Nielsen damping and geodesic acceleration (port of Weatherization's `rc_lm.m`) |
 | `1_optimization/1b_globalsolver/tiktak.jl` | global solver: TikTak multistart (port of the authors' Fortran code), works with any local solver |
 | `2_integration/quadrature.jl` | quadrature on a finite interval: Gauss–Legendre/Lobatto/Radau, Chebyshev (Fejér, Clenshaw–Curtis), Newton–Cotes and custom nodes (rules in `gauss/` and `interpolatory/`) |
+| `3_interpolation/` | interpolation on a fixed, extendable grid: piecewise Chebyshev and quintic Hermite (the scheme of Weatherization's `cvLattice.m`) |
 | `test/` | `runtests.jl`, plus tests mirroring the category folders; NIST StRD data in `test/data/nist_strd/` |
 
 ### Setup and tests
@@ -71,6 +72,29 @@ quadrature_rule(x; interval = (a, b))                               # weights fo
 Float16, Float32, Float64 and BigFloat; mapped to (a, b) they are within a rounding or two (see
 `?quadrature_rule`, Accuracy). Building a rule costs O(n²), so build it once outside the estimation
 loop.
+
+### Interpolation (when the support moves with the parameters)
+
+```julia
+const GRID = ChebyshevGrid(1.5)                       # cells of width 1.5, degree 12; or HermiteGrid(0.25)
+
+# f depends on θ: interpolate at every θ, on the cells the points x reach
+S = interpolate(v -> f(v, θ), GRID, x)
+S(x[1]), derivative(S, x[1])                          # value and exact derivative of the interpolant
+
+# f does not depend on θ: build one table, and extend it when the points leave it
+S = interpolate(f, GRID, (-6, 6))
+extend!(S, x)                                         # evaluates f at the new nodes only
+
+interpolation_error(S)                                # largest error against f, and where
+```
+
+The cells never move, so the objective stays smooth and its Jacobian exact while the range of `x`
+changes. Use `ChebyshevGrid` for smooth functions (most accurate per evaluation of `f`), and
+`HermiteGrid` for a continuous second derivative or exact values at the knots;
+`derivatives = :supplied` lets `f` return `(f, f′, f″)`. ForwardDiff Jacobians work through both, and
+`interpolation_weights` gives the pieces of an analytic one. Points outside the computed cells are an
+error, never an extrapolation.
 
 ## External links
 

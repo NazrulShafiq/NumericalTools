@@ -9,4 +9,7 @@ using Test
     @testset "2_integration" begin
         include(joinpath("2_integration", "test_quadrature.jl"))
     end
+    @testset "3_interpolation" begin
+        include(joinpath("3_interpolation", "test_interpolation.jl"))
+    end
 end
