@@ -1,15 +1,15 @@
 # NumericalTools' quadrature rules (2_integration) vs FastGaussQuadrature.jl and QuadGK.jl: accuracy
-# and speed of the Gauss nodes and weights, and convergence of every node family.
+# and speed of the Gauss nodes and weights, and convergence of every rule.
 #
 #   julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'     # once
-#   julia --project=benchmark benchmark/quadrature_vs_packages.jl [--full]
+#   julia --project=benchmark benchmark/quadrature_vs_packages.jl
 #
 # Part 1  Gauss–Legendre in Float64: gauss_legendre(n) vs FastGaussQuadrature.gausslegendre(n) and
 #         QuadGK.gauss(n).
-# Part 2  Gauss–Lobatto and Gauss–Radau in Float64: quadrature_rule(n; nodes = :lobatto / :radau) vs
+# Part 2  Gauss–Lobatto and Gauss–Radau in Float64: gauss_lobatto(n) and gauss_radau(n) vs
 #         FastGaussQuadrature.gausslobatto / gaussradau. Both Radau rules fix the node −1; that is
 #         checked at run time, and a rule fixing +1 would be mirrored before comparing.
-# Part 3  Relative error of ∫_{-1}^{1} f for every node family, n = 4 … 64, five integrands.
+# Part 3  Relative error of ∫_{-1}^{1} f for every rule, n = 4 … 60, five integrands.
 #
 # References: 256-bit BigFloat, from eigenvalue methods, so independent of our Newton iteration on
 # the Legendre recurrence.
@@ -21,12 +21,7 @@
 #                       same eigenvalue Newton (QuadGK's internal eigpolyrat and eigvec1!) runs on
 #                       sampled nodes only: the 30 nearest each end, where the weights are smallest,
 #                       and 30 spread over the rest. A sample can miss the worst node of a rule.
-#                       `--full` instead uses OUR OWN BigFloat rules on every node, labelled as such.
 #   Integrals           QuadGK.quadgk in BigFloat to rtol 1e-50, checked against closed forms.
-# Our own 256-bit rules are compared with the references wherever both are computed, which checks the
-# references and our algorithms at once. The weight differences that grow with n there are QuadGK's:
-# at n = 1000 its 256-bit weights are 8e-73 off a 512-bit rule, ours 8e-78. Both are far below
-# Float64 rounding.
 #
 # Metrics (Parts 1 and 2)
 #   node ulp   max |x − x*| / ulp(x*), x* the exact node; ≤ 0.5 means correctly rounded. An exact
@@ -46,10 +41,8 @@
 # then equals the integral exactly, as for the logit by symmetry.
 
 using NumericalTools, FastGaussQuadrature, QuadGK, LinearAlgebra, Printf
-const NT  = NumericalTools
 const FGQ = FastGaussQuadrature
 
-const FULL = "--full" in ARGS
 const PREC = 256
 const T_START = time()
 
@@ -131,8 +124,6 @@ function sampled_reference(J, idx, symmetric, label)
     return Reference(idx, x, w, label)
 end
 
-own_reference(rule, n, label) = ((x, w) = rule(BigFloat, n); Reference(collect(1:n), x, w, label))
-
 with_prec(f) = setprecision(f, BigFloat, PREC)
 
 # ---- metrics -------------------------------------------------------------------------------------
@@ -147,13 +138,6 @@ function errors(x::Vector{Float64}, w::Vector{Float64}, ref::Reference, symmetri
     n = length(x)
     sym = symmetric ? (all(i -> x[i] == -x[n+1-i] && w[i] == w[n+1-i], 1:n) ? "yes" : "no") : "—"
     return (; node, nabs, wt, ncr, wcr, sym)
-end
-
-# max |Δx| and max |Δw|/w between two BigFloat rules on the reference's indices
-function agreement(xb, wb, ref::Reference)
-    dx = maximum(k -> abs(xb[ref.idx[k]] - ref.x[k]), eachindex(ref.idx))
-    dw = maximum(k -> abs(wb[ref.idx[k]] - ref.w[k]) / ref.w[k], eachindex(ref.idx))
-    return Float64(dx), Float64(dw)
 end
 
 # ---- timing --------------------------------------------------------------------------------------
@@ -201,10 +185,9 @@ function print_row(n, label, e, t, runs)
 end
 
 # One table: for each n, a reference, then every contender's accuracy and time.
-function gauss_table(title, ns, contenders, reference; symmetric, radau = false, own = nothing)
+function gauss_table(title, ns, contenders, reference; symmetric, radau = false)
     println("\n", title)
     print_header()
-    checks = String[]
     for n in ns
         ref = reference(n)
         for (label, make) in contenders
@@ -213,15 +196,8 @@ function gauss_table(title, ns, contenders, reference; symmetric, radau = false,
             radau && x[1] != -1 && println("  WARNING: ", label, " has no node at −1 for n = ", n)
             print_row(label == first(first(contenders)) ? string(n) : "", label, errors(x, w, ref, symmetric), t, runs)
         end
-        is_own = occursin("OUR OWN", ref.label)
-        (is_own || length(ref.idx) != n) && println("         reference: ", ref.label)
-        if own !== nothing && length(ref.idx) == n && !is_own     # the sampled n = 10⁴ is too costly
-            dx, dw = agreement(with_prec(() -> own(BigFloat, n))..., ref)
-            push!(checks, @sprintf("%d: %.0e / %.0e", n, dx, dw))
-        end
+        length(ref.idx) != n && println("         reference: ", ref.label)
     end
-    isempty(checks) || println("  check, our $PREC-bit rule vs the reference (n: max |Δx| / max |Δw|/w):\n    ",
-                               join(checks, ",  "))
 end
 
 # ---- Part 1: Gauss–Legendre ------------------------------------------------------------------------
@@ -231,7 +207,6 @@ const LEGENDRE_N = (5, 10, 20, 50, 100, 500, 1000, 10_000)
 function legendre_reference(n)
     with_prec() do
         n <= 1000 && return full_reference(legendre_jacobi(n), "QuadGK.gauss(BigFloat, n)")
-        FULL && return own_reference(NT._gauss_legendre, n, "OUR OWN BigFloat rule (--full), all $n nodes")
         idx = sample_indices(n, true)
         sampled_reference(legendre_jacobi(n), idx, true,
                           "QuadGK eigenvalue Newton in BigFloat on $(2length(idx)) sampled nodes of $n")
@@ -240,19 +215,18 @@ end
 
 gauss_table("Part 1. Gauss–Legendre nodes and weights, Float64 (references at $PREC bits)",
             LEGENDRE_N,
-            ["NumericalTools"  => n -> (r = gauss_legendre(n); (r.nodes, r.weights)),
+            ["NumericalTools"  => n -> gauss_legendre(n),
              "FastGaussQuad."  => n -> FGQ.gausslegendre(n),
              "QuadGK.gauss"    => n -> QuadGK.gauss(n)],
-            legendre_reference; symmetric = true, own = NT._gauss_legendre)
+            legendre_reference; symmetric = true)
 
 # ---- Part 2: Gauss–Lobatto and Gauss–Radau ---------------------------------------------------------
 
 const ENDPOINT_N = (5, 10, 20, 50, 100, 1000, 10_000)
 
-function endpoint_reference(n, jacobi, rule, symmetric)
+function endpoint_reference(n, jacobi, symmetric)
     with_prec() do
         n <= 1000 && return full_reference(jacobi(n), "QuadGK.gauss on the modified Jacobi matrix")
-        FULL && return own_reference(rule, n, "OUR OWN BigFloat rule (--full), all $n nodes")
         idx = sample_indices(n, symmetric)
         sampled_reference(jacobi(n), idx, symmetric,
                           "QuadGK eigenvalue Newton on the modified Jacobi matrix, " *
@@ -262,19 +236,19 @@ end
 
 gauss_table("Part 2a. Gauss–Lobatto (±1 included), Float64 (references at $PREC bits)",
             ENDPOINT_N,
-            ["NumericalTools" => n -> (r = quadrature_rule(n; nodes = :lobatto); (r.nodes, r.weights)),
+            ["NumericalTools" => n -> gauss_lobatto(n),
              "FastGaussQuad." => n -> FGQ.gausslobatto(n)],
-            n -> endpoint_reference(n, lobatto_jacobi, NT._gauss_lobatto, true);
-            symmetric = true, own = NT._gauss_lobatto)
+            n -> endpoint_reference(n, lobatto_jacobi, true);
+            symmetric = true)
 
 gauss_table("Part 2b. Gauss–Radau (−1 included), Float64 (references at $PREC bits)",
             ENDPOINT_N,
-            ["NumericalTools" => n -> (r = quadrature_rule(n; nodes = :radau); (r.nodes, r.weights)),
+            ["NumericalTools" => n -> gauss_radau(n),
              "FastGaussQuad." => n -> FGQ.gaussradau(n)],
-            n -> endpoint_reference(n, radau_jacobi, NT._gauss_radau, false);
-            symmetric = false, radau = true, own = NT._gauss_radau)
+            n -> endpoint_reference(n, radau_jacobi, false);
+            symmetric = false, radau = true)
 
-# ---- Part 3: convergence of every node family -------------------------------------------------------
+# ---- Part 3: convergence of every rule -------------------------------------------------------
 
 # (name, f, closed form or nothing); the closed forms are thunks, evaluated at PREC bits
 const INTEGRANDS = [
@@ -285,24 +259,22 @@ const INTEGRANDS = [
     ("1/(1 + exp(−10x))  (logit)",  x -> 1 / (1 + exp(-10x)),         () -> big(1)),   # σ(x) + σ(−x) = 1
 ]
 
-const FAMILIES = [:legendre => "Gauss–Legendre", :lobatto => "Gauss–Lobatto", :radau => "Gauss–Radau",
-                  :chebyshev => "Fejér 1", :chebyshev_extrema => "Clenshaw–Curtis",
-                  :chebyshev2 => "Fejér 2", :uniform => "closed Newton–Cotes",
-                  :uniform_open => "open Newton–Cotes"]
-const CONV_N = (4, 8, 16, 32, 64)
+const RULES = [gauss_legendre => "Gauss–Legendre", gauss_lobatto => "Gauss–Lobatto", gauss_radau => "Gauss–Radau",
+                  fejer1 => "Fejér 1", clenshaw_curtis => "Clenshaw–Curtis",
+                  fejer2 => "Fejér 2", newton_cotes => "Newton–Cotes"]
+const CONV_N = (4, 8, 16, 32, 60)
 
 println("\nPart 3. Relative error |Q − I| / |I| of the Float64 rule, ∫_{-1}^{1} f; I from QuadGK.quadgk at $PREC bits")
-rules = Dict((fam, n) => quadrature_rule(n; nodes = fam) for (fam, _) in FAMILIES for n in CONV_N)
 closed_check = Float64[]
 for (name, f, closed) in INTEGRANDS
     I, E = with_prec(() -> quadgk(f, big(-1), big(0), big(3) / 10, big(1); rtol = big(10)^-50, order = 15))
     closed === nothing || push!(closed_check, with_prec(() -> (c = closed(); Float64(abs(I - c) / abs(c)))))
     @printf("\n  f(x) = %s,  I = %.17f\n", name, Float64(I))
-    @printf("  %-38s", "nodes"); foreach(n -> @printf("%10s", "n = $n"), CONV_N); println()
-    for (fam, classical) in FAMILIES
-        @printf("  %-38s", ":$fam ($classical)")
+    @printf("  %-38s", "rule"); foreach(n -> @printf("%10s", "n = $n"), CONV_N); println()
+    for (rule, classical) in RULES
+        @printf("  %-38s", "$rule ($classical)")
         for n in CONV_N
-            Q = integrate(f, rules[(fam, n)])
+            Q = rule(f, n, -1, 1)
             err = Float64(abs(big(Q) - I) / abs(I))
             err < 1e-40 ? @printf("%10s", "0") : @printf("%10.1e", err)
         end

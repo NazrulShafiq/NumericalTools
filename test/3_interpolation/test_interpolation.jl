@@ -124,11 +124,11 @@ const ALL_GRIDS = [("chebyshev", w -> ChebyshevGrid(w), inclusive, 1.5),
     @testset "$name: Jacobian when the support moves with θ" for (name, make, f, w) in ALL_GRIDS[[1, 4]]
         # E[f(μ + σν; δ)] for ν ~ N(0,1), as a function of θ = (μ, σ, δ₁): the points move with (μ, σ)
         # and the function changes with δ₁.
-        q = gauss_legendre(40; interval = (-6, 6))
-        φ = q.weights .* exp.(-q.nodes .^ 2 ./ 2) ./ sqrt(2π)
+        ν, wν = gauss_legendre(40, -6, 6)
+        φ = wν .* exp.(-ν .^ 2 ./ 2) ./ sqrt(2π)
         grid = make(w)
         δ(θ) = [θ[3]; INT_δ[2:end]]
-        points(θ) = θ[1] .+ θ[2] .* q.nodes
+        points(θ) = θ[1] .+ θ[2] .* ν
         direct(θ) = dot(φ, inclusive.(Ref(δ(θ)), points(θ)))
         function interpolated(θ)
             xs = points(θ)
@@ -140,7 +140,7 @@ const ALL_GRIDS = [("chebyshev", w -> ChebyshevGrid(w), inclusive, 1.5),
             S = interpolate(x -> inclusive(δ(θ), x), grid, xs)
             dδ = [exp(θ[3] + INT_β[1] * z - inclusive(δ(θ), z)) for z in interpolation_nodes(S)]
             node(x) = ((r, wt) = interpolation_weights(S, x); sum(wt .* dδ[r]))
-            return [dot(φ, derivative.(Ref(S), xs)), dot(φ, derivative.(Ref(S), xs) .* q.nodes), dot(φ, node.(xs))]
+            return [dot(φ, derivative.(Ref(S), xs)), dot(φ, derivative.(Ref(S), xs) .* ν), dot(φ, node.(xs))]
         end
         tol = grid isa ChebyshevGrid ? 1e-10 : 1e-5
         for σ in (0.8, 1.5, 3.0)
@@ -157,15 +157,15 @@ const ALL_GRIDS = [("chebyshev", w -> ChebyshevGrid(w), inclusive, 1.5),
 
     @testset "in a least-squares estimation" begin
         # recover (μ, σ) of a random coefficient from moments computed without interpolation
-        q = gauss_legendre(40; interval = (-6, 6))
-        φ = q.weights .* exp.(-q.nodes .^ 2 ./ 2) ./ sqrt(2π)
+        ν, wν = gauss_legendre(40, -6, 6)
+        φ = wν .* exp.(-ν .^ 2 ./ 2) ./ sqrt(2π)
         shifts = range(-2, 2, length = 8)
         truth = [0.4, 1.7]
-        data = [dot(φ, inclusive.(s + truth[1] .+ truth[2] .* q.nodes)) for s in shifts]
+        data = [dot(φ, inclusive.(s + truth[1] .+ truth[2] .* ν)) for s in shifts]
         S = interpolate(inclusive, ChebyshevGrid(1.5), (-1, 1))     # one table for the whole search
         function resid!(r, θ)
             for (i, s) in enumerate(shifts)
-                xs = s + θ[1] .+ θ[2] .* q.nodes
+                xs = s + θ[1] .+ θ[2] .* ν
                 extend!(S, xs)
                 r[i] = dot(φ, S.(xs)) - data[i]
             end
@@ -176,7 +176,7 @@ const ALL_GRIDS = [("chebyshev", w -> ChebyshevGrid(w), inclusive, 1.5),
         @test res.minimizer ≈ truth atol = 1e-7
         # a start whose points need more cells than allowed is a failed start for TikTak, not a crash
         small = interpolate(inclusive, ChebyshevGrid(1.5; max_cells = 20), (-1, 1))
-        obj(θ) = (xs = θ[1] .+ θ[2] .* q.nodes; extend!(small, xs); (dot(φ, small.(xs)) - data[4])^2)
+        obj(θ) = (xs = θ[1] .+ θ[2] .* ν; extend!(small, xs); (dot(φ, small.(xs)) - data[4])^2)
         tt = tiktak(obj, identity, [0.0, 0.5], [1.0, 40.0]; n_sobol = 32, n_local = 2, polish = false)
         @test 0 < tt.n_legitimate < 32
     end

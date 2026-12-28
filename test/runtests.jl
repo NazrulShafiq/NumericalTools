@@ -7,7 +7,7 @@ using Test
         include(joinpath("1_optimization", "1b_globalsolver", "test_tiktak.jl"))
     end
     @testset "2_integration" begin
-        include(joinpath("2_integration", "test_quadrature.jl"))
+        include(joinpath("2_integration", "2a_quadrature", "test_quadrature.jl"))
     end
     @testset "3_interpolation" begin
         include(joinpath("3_interpolation", "test_interpolation.jl"))
